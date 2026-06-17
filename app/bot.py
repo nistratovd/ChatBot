@@ -56,8 +56,7 @@ async def start_quiz(message: Message, repo: QuizRepository) -> None:
         )
         await remember_bot_message(repo, sent, message.from_user.id)
         return
-    #Отключаем бота
-    attempt.total_questions = 0;
+
     if attempt.total_questions == 0:
         sent = await message.answer(
             "Нет активного квиза",
