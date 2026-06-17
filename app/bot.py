@@ -59,7 +59,7 @@ async def start_quiz(message: Message, repo: QuizRepository) -> None:
 
     if attempt.total_questions == 0:
         sent = await message.answer(
-            "Опрос пока не содержит активных вопросов. Попробуйте позже.",
+            "Нет активного квиза",
             reply_markup=restart_keyboard(),
             protect_content=True,
         )
