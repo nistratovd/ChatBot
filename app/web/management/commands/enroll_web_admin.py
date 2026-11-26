@@ -1,4 +1,5 @@
 import os
+import stat
 from getpass import getpass
 from pathlib import Path
 
@@ -10,6 +11,27 @@ from django.db import transaction
 from django_otp.plugins.otp_totp.models import TOTPDevice
 
 
+def read_private_password(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "r", encoding="utf-8") as stream:
+            info = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) & 0o077
+            ):
+                raise CommandError(
+                    "Use a private password file owned by the current user (mode 0600)."
+                )
+            password = stream.read(258).removesuffix("\n")
+    except (OSError, UnicodeError):
+        raise CommandError("Could not read the private password file.") from None
+    if not password or "\n" in password or len(password) > 256:
+        raise CommandError("Use one password of at most 256 characters in the private file.")
+    return password
+
+
 class Command(BaseCommand):
     help = "Enroll a staff account and write its TOTP setup URI to a new private file."
 
@@ -17,15 +39,23 @@ class Command(BaseCommand):
         parser.add_argument("username")
         parser.add_argument("--output", type=Path, required=True)
         parser.add_argument("--create", action="store_true", help="Create a staff-only account.")
+        parser.add_argument(
+            "--password-file", type=Path, help="Read the first password from a private file."
+        )
 
-    def handle(self, username, output, create, **options):
+    def handle(self, username, output, create, password_file, **options):
         users = get_user_model().objects
         new_user = None
+        if password_file and not create:
+            raise CommandError("--password-file requires --create.")
         if create:
             new_user = users.model(username=username, is_staff=True)
-            password = getpass("Password: ")
-            if password != getpass("Repeat password: "):
-                raise CommandError("Passwords differ.")
+            if password_file:
+                password = read_private_password(password_file)
+            else:
+                password = getpass("Password: ")
+                if password != getpass("Repeat password: "):
+                    raise CommandError("Passwords differ.")
             if len(password) > 256:
                 raise CommandError("Use at most 256 characters.")
             try:

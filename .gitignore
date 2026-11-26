@@ -7,10 +7,12 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 .venv/
+.venv-web/
 venv/
 .env
 .env.*
 !.env.example
+!.env.web.example
 
 # Docker/runtime
 postgres_data/

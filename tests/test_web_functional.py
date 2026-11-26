@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.core.management import call_command
+from django.core.management import CommandError, call_command
 from django.test import override_settings
 from django_otp.plugins.otp_totp.models import TOTPDevice
 
@@ -136,3 +136,33 @@ class PanelWorkflow(WebTestCase):
                 "enroll_web_admin", "new-staff", output=path.with_suffix(".new"), stdout=StringIO()
             )
             self.assertFalse(TOTPDevice.objects.filter(pk=old_device.pk).exists())
+
+    def test_enrollment_from_private_password_file(self):
+        with TemporaryDirectory() as directory:
+            password = Path(directory) / "password"
+            output = Path(directory) / "enrollment"
+            password.write_text(PASSWORD + "\n", encoding="utf-8")
+            password.chmod(0o644)
+            with self.assertRaisesMessage(CommandError, "Use a private password file"):
+                call_command(
+                    "enroll_web_admin",
+                    "automated-staff",
+                    create=True,
+                    output=output,
+                    password_file=password,
+                    stdout=StringIO(),
+                )
+            self.assertFalse(output.exists())
+            password.chmod(0o600)
+            call_command(
+                "enroll_web_admin",
+                "automated-staff",
+                create=True,
+                output=output,
+                password_file=password,
+                stdout=StringIO(),
+            )
+            user = get_user_model().objects.get(username="automated-staff")
+            self.assertTrue(user.check_password(PASSWORD))
+            self.assertTrue(TOTPDevice.objects.filter(user=user, confirmed=True).exists())
+            self.assertEqual(output.stat().st_mode & 0o777, 0o600)
