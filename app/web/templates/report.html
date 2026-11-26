@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="heading"><div><h1>Результаты</h1><p>Попытки, ответы участников и победители.</p></div>{% if rows %}<a class="button primary" href="{% url 'export' kind %}?page={{ page }}">↓ Скачать страницу CSV</a>{% endif %}</div>
+<nav class="tabs" aria-label="Тип отчёта">
+  {% for key, details in reports.items %}<a href="{% url 'report' key %}" {% if key == kind %}aria-current="page"{% endif %}>{{ details.0 }}</a>{% endfor %}
+</nav>
+<section class="card table-card" aria-label="{{ title }}">
+  {% if rows %}<div class="table-overflow" tabindex="0" role="region" aria-label="{{ title }}">
+  <table><thead><tr>{% for column in columns %}<th scope="col">{{ column }}</th>{% endfor %}</tr></thead>
+  <tbody>{% for row in rows %}<tr>{% for cell in row %}{% if forloop.first %}<th scope="row">{{ cell }}</th>{% else %}<td>{{ cell }}</td>{% endif %}{% endfor %}</tr>{% endfor %}</tbody></table></div>
+  {% else %}<div class="empty"><span class="tile-icon" aria-hidden="true">▤</span><h2>Нет записей на этой странице</h2><p>Отчёт заполнится после прохождения квиза участниками.</p></div>{% endif %}
+  {% include "pagination.html" %}
+</section>
+{% endblock %}

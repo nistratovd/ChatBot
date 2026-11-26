@@ -6,6 +6,7 @@ from pathlib import Path
 import asyncpg
 from aiogram.types import User
 
+from app.locks import QUIZ_EXCLUSIVE_LOCK, QUIZ_SHARED_LOCK
 from app.models import AllowedUser, AnswerOption, Attempt, Question
 
 
@@ -168,6 +169,7 @@ class QuizRepository:
             return None
 
         async with self.pool.acquire() as conn, conn.transaction():
+            await conn.execute(QUIZ_SHARED_LOCK)
             await conn.execute("SELECT pg_advisory_xact_lock($1)", user.id)
             row = await conn.fetchrow(
                 """
@@ -247,6 +249,7 @@ class QuizRepository:
         """Сохраняет ответ. Возвращает correctness или None, если ответ уже есть/некорректен."""
 
         async with self.pool.acquire() as conn, conn.transaction():
+            await conn.execute(QUIZ_SHARED_LOCK)
             active_attempt = await conn.fetchval(
                 """
                 SELECT EXISTS(
@@ -315,6 +318,7 @@ class QuizRepository:
 
     async def complete_attempt_if_finished(self, attempt_id: int, user: User) -> bool:
         async with self.pool.acquire() as conn, conn.transaction():
+            await conn.execute(QUIZ_SHARED_LOCK)
             stats = await conn.fetchrow(
                 """
                 SELECT
@@ -424,7 +428,8 @@ async def reset_database(pool: asyncpg.Pool, *, include_questions: bool = False)
         RESTART IDENTITY CASCADE
         """
 
-    async with pool.acquire() as conn:
+    async with pool.acquire() as conn, conn.transaction():
+        await conn.execute(QUIZ_EXCLUSIVE_LOCK)
         await conn.execute(truncate_sql)
 
 
@@ -432,6 +437,7 @@ async def seed_questions(pool: asyncpg.Pool, json_path: Path) -> None:
     questions_json = await asyncio.to_thread(json_path.read_text, encoding="utf-8")
     questions = json.loads(questions_json)
     async with pool.acquire() as conn, conn.transaction():
+        await conn.execute(QUIZ_EXCLUSIVE_LOCK)
         for question in questions:
             question_id = await conn.fetchval(
                 """

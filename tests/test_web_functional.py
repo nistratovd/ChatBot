@@ -1,0 +1,138 @@
+from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from django.contrib.auth import get_user_model
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.management import call_command
+from django.test import override_settings
+from django_otp.plugins.otp_totp.models import TOTPDevice
+
+from tests.web_support import PASSWORD, WebTestCase
+
+
+class PanelWorkflow(WebTestCase):
+    def test_questions_create_edit_and_json_import(self):
+        self.log_in()
+        self.assertContains(self.get("/"), "Пока нет попыток")
+        self.assertRedirects(
+            self.post("/questions/new/", self.question_data()),
+            "/questions/",
+            fetch_redirect_response=False,
+        )
+        self.assertEqual(self.sql("SELECT text FROM questions"), [("Синтетический вопрос",)])
+        self.assertEqual(
+            self.sql("SELECT is_correct FROM answer_options ORDER BY id"), [(True,), (False,)]
+        )
+        form = self.get("/questions/1/").context["form"]
+        self.assertRedirects(
+            self.post(
+                "/questions/1/",
+                self.question_data(
+                    version=form.initial["version"],
+                    **{"options-INITIAL_FORMS": "2"},
+                    text="Обновлённый вопрос",
+                    sort_order=3,
+                ),
+            ),
+            "/questions/",
+            fetch_redirect_response=False,
+        )
+        sample = SimpleUploadedFile(
+            "sample.json",
+            Path("app/data/questions.example.json").read_bytes(),
+            content_type="application/json",
+        )
+        self.assertRedirects(
+            self.post("/questions/import/", {"document": sample}),
+            "/questions/",
+            fetch_redirect_response=False,
+        )
+        self.assertEqual(
+            self.sql("SELECT sort_order FROM questions ORDER BY sort_order"), [(1,), (2,), (3,)]
+        )
+        self.assertContains(self.get("/questions/"), "Обновлённый вопрос")
+
+    def test_access_and_confirmation(self):
+        self.log_in()
+        self.assertContains(self.get("/access/"), "Доступ открыт для всех")
+        self.assertRedirects(
+            self.post("/access/new/", {"user_id": 50123, "username": "@PanelTester"}),
+            "/access/",
+            fetch_redirect_response=False,
+        )
+        self.assertContains(self.get("/access/"), "@PanelTester")
+        self.assertRedirects(
+            self.post("/access/50123/", {"user_id": 7, "note": "Тестовая группа"}),
+            "/access/",
+            fetch_redirect_response=False,
+        )
+        self.assertEqual(
+            self.sql("SELECT telegram_user_id, note FROM quiz_allowed_users"),
+            [(50123, "Тестовая группа")],
+        )
+        remove_token = self.get("/access/50123/remove/").context["form"].initial["token"]
+        response = self.post(
+            "/access/50123/remove/", {"token": remove_token, "confirmation": "УБРАТЬ"}, follow=True
+        )
+        self.assertContains(response, "Последнего участника")
+        open_token = self.get("/access/open/").context["form"].initial["token"]
+        self.assertRedirects(
+            self.post("/access/open/", {"token": open_token, "confirmation": "ДОСТУП"}),
+            "/access/",
+            fetch_redirect_response=False,
+        )
+        self.assertEqual(self.sql("SELECT telegram_user_id FROM quiz_allowed_users"), [])
+
+    @override_settings(WEB_ALLOW_RESET=True)
+    def test_reports_and_reset_keep_questions(self):
+        self.log_in()
+        self.post("/questions/new/", self.question_data())
+        attempt = self.sql("""
+            INSERT INTO quiz_attempts (telegram_user_id, total_questions, correct_answers, completed_at)
+            VALUES (50123, 1, 1, NOW()) RETURNING id
+        """)[0][0]
+        self.sql(
+            "INSERT INTO user_answers (attempt_id,telegram_user_id,question_id,option_id,is_correct) VALUES (%s,50123,1,1,true)",
+            (attempt,),
+        )
+        self.sql(
+            "INSERT INTO successful_users (telegram_user_id, attempt_id) VALUES (50123,%s)",
+            (attempt,),
+        )
+        self.assertContains(self.get("/"), "100% завершили")
+        self.assertContains(self.get("/reports/attempts/"), "Завершена")
+        self.assertContains(self.get("/reports/answers/"), "Синтетический вопрос")
+        self.assertContains(self.get("/reports/winners/"), "50123")
+        self.assertIn("50123", self.get("/reports/winners/export/").content.decode("utf-8-sig"))
+        token = self.get("/maintenance/results/").context["form"].initial["token"]
+        self.assertRedirects(
+            self.post("/maintenance/results/", {"token": token, "confirmation": "РЕЗУЛЬТАТЫ"}),
+            "/maintenance/",
+            fetch_redirect_response=False,
+        )
+        self.assertEqual(self.sql("SELECT count(*) FROM questions"), [(1,)])
+        self.assertEqual(self.sql("SELECT count(*) FROM quiz_attempts"), [(0,)])
+        self.assertEqual(self.sql("SELECT count(*) FROM successful_users"), [(0,)])
+
+    def test_staff_enrollment_uses_private_file_and_revokes_old_device(self):
+        with TemporaryDirectory() as private_dir:
+            path = Path(private_dir) / "enrollment"
+            with patch(
+                "app.web.management.commands.enroll_web_admin.getpass", return_value=PASSWORD
+            ):
+                call_command(
+                    "enroll_web_admin", "new-staff", create=True, output=path, stdout=StringIO()
+                )
+            user = get_user_model().objects.get(username="new-staff")
+            self.assertTrue(user.is_staff)
+            self.assertFalse(user.is_superuser)
+            self.assertTrue(user.password.startswith("argon2$argon2id$"))
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertTrue(path.read_text().startswith("otpauth://totp/"))
+            old_device = TOTPDevice.objects.get(user=user)
+            call_command(
+                "enroll_web_admin", "new-staff", output=path.with_suffix(".new"), stdout=StringIO()
+            )
+            self.assertFalse(TOTPDevice.objects.filter(pk=old_device.pk).exists())

@@ -1,0 +1,39 @@
+{% load tz %}
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ title }} · QuizBot</title>
+  <link rel="stylesheet" href="{% url 'style' %}">
+  {% block head %}{% endblock %}
+</head>
+<body>
+  <a class="skip" href="#main">Перейти к содержимому</a>
+  {% if not public_error and request.user.is_authenticated and request.user.is_staff and request.user.is_verified %}
+  <div class="layout">
+    <aside class="sidebar">
+      <a href="{% url 'dashboard' %}" class="brand"><span class="brand-icon" aria-hidden="true"><i></i><i></i><i></i></span><span>QuizBot<small>Панель управления</small></span></a>
+      <nav aria-label="Разделы панели">
+        <a href="{% url 'dashboard' %}" {% if section == 'dashboard' %}aria-current="page"{% endif %}><span class="nav-icon" aria-hidden="true">▦</span>Обзор</a>
+        <a href="{% url 'questions' %}" {% if section == 'questions' %}aria-current="page"{% endif %}><span class="nav-icon" aria-hidden="true">☷</span>Вопросы</a>
+        <a href="{% url 'report' 'attempts' %}" {% if section == 'reports' %}aria-current="page"{% endif %}><span class="nav-icon" aria-hidden="true">▤</span>Результаты</a>
+        <a href="{% url 'access' %}" {% if section == 'access' %}aria-current="page"{% endif %}><span class="nav-icon" aria-hidden="true">◈</span>Доступ</a>
+        <a href="{% url 'maintenance' %}" {% if section == 'maintenance' %}aria-current="page"{% endif %}><span class="nav-icon" aria-hidden="true">⚙</span>Обслуживание</a>
+      </nav>
+      <form class="sign-out" method="post" action="{% url 'logout' %}">{% csrf_token %}<button class="quiet" type="submit"><span aria-hidden="true">↪</span> Выйти</button></form>
+    </aside>
+    <div class="workspace">
+      <header class="topbar"><span>Telegram-квиз</span><span class="account"><span aria-hidden="true">{{ request.user.get_username|slice:":1"|upper }}</span><strong>{{ request.user.get_username }}</strong></span></header>
+  {% else %}
+  <div class="public-layout">
+    <header class="public-header"><a href="{% url 'login' %}" class="brand"><span class="brand-icon" aria-hidden="true"><i></i><i></i><i></i></span><span>QuizBot<small>Панель управления</small></span></a></header>
+  {% endif %}
+    <main id="main" class="main">
+      {% if not public_error %}{% for message in messages %}<div class="feedback {{ message.tags }}" role="{% if message.tags == 'error' %}alert{% else %}status{% endif %}">{{ message }}</div>{% endfor %}{% endif %}
+      {% block content %}{% endblock %}
+    </main>
+  {% if not public_error and request.user.is_authenticated and request.user.is_staff and request.user.is_verified %}</div>{% endif %}
+  </div>
+</body>
+</html>

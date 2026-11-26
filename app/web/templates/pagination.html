@@ -1,0 +1,7 @@
+{% if previous or following %}
+<nav class="pagination" aria-label="Страницы">
+  {% if previous %}<a class="button" href="?page={{ previous }}">← Назад</a>{% endif %}
+  <span>Страница {{ page }}</span>
+  {% if following %}<a class="button" href="?page={{ following }}">Далее →</a>{% endif %}
+</nav>
+{% endif %}

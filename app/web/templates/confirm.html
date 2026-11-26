@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block content %}
+<a class="back" href="{% url back %}">← Назад</a>
+<div class="heading"><div><h1>{{ title }}</h1><p>{{ description }}</p></div></div>
+<form class="card editor" method="post">
+  {% csrf_token %}
+  <p>Для подтверждения введите <strong class="confirmation-phrase">{{ phrase }}</strong>.</p>
+  {% include "fields.html" %}
+  <div class="actions"><button class="button danger" type="submit">{{ title }}</button><a class="button" href="{% url back %}">Отмена</a></div>
+</form>
+{% endblock %}

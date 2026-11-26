@@ -2,7 +2,7 @@ from html import escape
 from re import Pattern, compile
 from typing import Any
 
-CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "＝", "＋", "－", "＠", "\t", "\r")
 SENSITIVE_URL_RE: Pattern[str] = compile(r"(postgres(?:ql)?://[^:/\s]+:)([^@\s]+)(@)")
 
 
@@ -16,7 +16,7 @@ def sanitize_csv_cell(value: Any) -> str:
     """Готовит значение для CSV и блокирует spreadsheet formula injection."""
 
     text = format_plain_value(value)
-    if text.startswith(CSV_FORMULA_PREFIXES):
+    if text.startswith(CSV_FORMULA_PREFIXES) or text.lstrip().startswith(CSV_FORMULA_PREFIXES):
         return f"'{text}"
     return text
 

@@ -1,0 +1,217 @@
+import json
+import re
+from urllib.parse import urlsplit
+
+from django import forms
+from django.conf import settings
+from django.core.exceptions import ValidationError
+
+MAX_OPTIONS = 10
+MAX_IMPORT_QUESTIONS = 100
+
+
+class LoginForm(forms.Form):
+    username = forms.CharField(
+        label="Логин",
+        max_length=150,
+        widget=forms.TextInput(attrs={"autocomplete": "username", "autofocus": True}),
+    )
+    password = forms.CharField(
+        label="Пароль",
+        max_length=256,
+        strip=False,
+        widget=forms.PasswordInput(attrs={"autocomplete": "current-password"}),
+    )
+    code = forms.RegexField(
+        r"\A[0-9]{6}\Z",
+        label="Код из приложения",
+        min_length=6,
+        max_length=6,
+        widget=forms.TextInput(attrs={"autocomplete": "one-time-code", "inputmode": "numeric"}),
+    )
+
+
+class QuestionForm(forms.Form):
+    version = forms.RegexField(r"\A[0-9]{1,10}\Z", required=False, widget=forms.HiddenInput)
+    sort_order = forms.IntegerField(label="Порядок", min_value=1, max_value=100_000)
+    text = forms.CharField(
+        label="Текст вопроса", max_length=1000, widget=forms.Textarea(attrs={"rows": 3})
+    )
+    photo_url = forms.CharField(label="HTTPS-ссылка на фото", required=False, max_length=1000)
+    photo_file_id = forms.RegexField(
+        r"\A[A-Za-z0-9_-]+\Z", label="Telegram file ID", max_length=256, required=False
+    )
+    is_active = forms.BooleanField(label="Показывать в квизе", required=False, initial=True)
+
+    def clean_photo_url(self):
+        value = self.cleaned_data["photo_url"]
+        if not value:
+            return ""
+        try:
+            url = urlsplit(value)
+            allowed = (
+                url.scheme == "https"
+                and url.hostname in settings.WEB_PHOTO_HOSTS
+                and url.netloc.lower() == url.hostname
+                and not url.fragment
+                and not any(char.isspace() or char == "\\" for char in value)
+            )
+        except ValueError:
+            allowed = False
+        if not allowed:
+            raise ValidationError(
+                "Укажите HTTPS-ссылку на разрешённый хост или используйте Telegram file ID."
+            )
+        return value
+
+    def clean(self):
+        cleaned = super().clean()
+        if cleaned.get("photo_url") and cleaned.get("photo_file_id"):
+            raise ValidationError("Выберите один источник изображения.")
+        return cleaned
+
+
+class OptionForm(forms.Form):
+    text = forms.CharField(label="Вариант ответа", max_length=120)
+    is_correct = forms.BooleanField(label="Верный", required=False)
+
+
+class OptionsFormSet(forms.BaseFormSet):
+    def clean(self):
+        if any(self.errors):
+            return
+        options = [
+            form.cleaned_data
+            for form in self.forms
+            if form.cleaned_data and not form.cleaned_data.get("DELETE")
+        ]
+        if not 2 <= len(options) <= MAX_OPTIONS:
+            raise ValidationError("Добавьте от 2 до 10 вариантов ответа.")
+        if not any(option["is_correct"] for option in options):
+            raise ValidationError("Отметьте хотя бы один правильный ответ.")
+
+
+OptionSet = forms.formset_factory(
+    OptionForm,
+    formset=OptionsFormSet,
+    extra=0,
+    max_num=MAX_OPTIONS,
+    validate_max=True,
+    absolute_max=MAX_OPTIONS,
+    can_delete=True,
+)
+
+
+class AccessForm(forms.Form):
+    user_id = forms.IntegerField(
+        label="Telegram ID",
+        min_value=1,
+        max_value=2**52 - 1,
+        widget=forms.TextInput(attrs={"inputmode": "numeric"}),
+    )
+    username = forms.RegexField(
+        r"\A@?[A-Za-z0-9_]{1,32}\Z", label="Имя пользователя", max_length=33, required=False
+    )
+    first_name = forms.CharField(label="Имя", max_length=64, required=False)
+    last_name = forms.CharField(label="Фамилия", max_length=64, required=False)
+    note = forms.CharField(label="Заметка", max_length=200, required=False)
+
+    def clean_username(self):
+        return self.cleaned_data["username"].removeprefix("@")
+
+
+class ConfirmationForm(forms.Form):
+    token = forms.CharField(max_length=350, widget=forms.HiddenInput)
+    confirmation = forms.CharField(label="Подтверждение", strip=False, max_length=30)
+
+    def __init__(self, *args, phrase, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.phrase = phrase
+
+    def clean_confirmation(self):
+        if self.cleaned_data["confirmation"] != self.phrase:
+            raise ValidationError("Введите указанную фразу точно.")
+        return self.phrase
+
+
+class ImportForm(forms.Form):
+    document = forms.FileField(
+        label="Файл с вопросами",
+        max_length=150,
+        widget=forms.ClearableFileInput(attrs={"accept": ".json,application/json"}),
+    )
+
+    def clean_document(self):
+        document = self.cleaned_data["document"]
+        if document.size > settings.MAX_IMPORT_BYTES:
+            raise ValidationError("Размер файла не должен превышать 250 КБ.")
+        try:
+            raw = json.loads(document.read().decode("utf-8-sig"), object_pairs_hook=unique_keys)
+        except (ValueError, RecursionError):
+            raise ValidationError("Загрузите корректный JSON в кодировке UTF-8.") from None
+        if not isinstance(raw, list) or not 1 <= len(raw) <= MAX_IMPORT_QUESTIONS:
+            raise ValidationError("В файле должно быть от 1 до 100 вопросов.")
+        questions = []
+        orders = set()
+        for number, item in enumerate(raw, start=1):
+            try:
+                question, options = parse_question(item)
+                if question["sort_order"] in orders:
+                    raise ValueError
+                orders.add(question["sort_order"])
+            except (ValueError, TypeError):
+                raise ValidationError(
+                    f"Проверьте поля, порядковый номер и варианты ответа у вопроса {number}."
+                ) from None
+            questions.append((question, options))
+        return questions
+
+
+def unique_keys(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError
+    return result
+
+
+def parse_question(item):
+    allowed = {"sort_order", "text", "photo_url", "photo_file_id", "is_active", "options"}
+    if (
+        not isinstance(item, dict)
+        or item.keys() - allowed
+        or type(item.get("sort_order")) is not int
+        or not isinstance(item.get("text"), str)
+        or type(item.get("is_active", True)) is not bool
+        or any(
+            item.get(field) is not None and not isinstance(item[field], str)
+            for field in ("photo_url", "photo_file_id")
+        )
+    ):
+        raise ValueError
+    form = QuestionForm({**item, "is_active": item.get("is_active", True)})
+    options = item.get("options")
+    if not form.is_valid() or not isinstance(options, list) or not 2 <= len(options) <= MAX_OPTIONS:
+        raise ValueError
+    cleaned_options = {}
+    for index, option in enumerate(options, start=1):
+        if (
+            not isinstance(option, dict)
+            or option.keys() - {"text", "is_correct", "sort_order"}
+            or not isinstance(option.get("text"), str)
+            or type(option.get("is_correct")) is not bool
+        ):
+            raise ValueError
+        order = option.get("sort_order", index)
+        option_form = OptionForm(option)
+        if type(order) is not int or not 0 <= order <= 100_000 or order in cleaned_options:
+            raise ValueError
+        if not option_form.is_valid():
+            raise ValueError
+        cleaned_options[order] = option_form.cleaned_data
+    if not any(option["is_correct"] for option in cleaned_options.values()):
+        raise ValueError
+    return form.cleaned_data, [cleaned_options[key] for key in sorted(cleaned_options)]
+
+
+def parse_page(value):
+    return int(value) if re.fullmatch(r"[1-9][0-9]{0,2}", value) else 1

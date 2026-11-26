@@ -1,0 +1,8 @@
+{% extends "base.html" %}
+{% block content %}
+<a class="back" href="{% url 'access' %}">← К списку доступа</a>
+<div class="heading"><div><h1>{{ title }}</h1><p>Telegram ID определяет, кто сможет участвовать в закрытом квизе.</p></div></div>
+<form class="card editor" method="post">{% csrf_token %}{% include "fields.html" %}
+  <div class="actions"><button class="button primary" type="submit">Сохранить</button><a class="button" href="{% url 'access' %}">Отмена</a>{% if user_id %}<a class="button danger-outline" href="{% url 'access-remove' user_id %}">Убрать из списка</a>{% endif %}</div>
+</form>
+{% endblock %}

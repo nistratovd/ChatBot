@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block head %}<script src="{% url 'editor-js' %}" defer></script>{% endblock %}
+{% block content %}
+<a class="back" href="{% url 'questions' %}">← К вопросам</a>
+<div class="heading"><div><h1>{{ title }}</h1><p>Первый активный вопрос отображается как приветствие.</p></div></div>
+<form method="post" class="editor form-flow">
+  {% csrf_token %}
+  <section class="card editor-card"><h2>Вопрос</h2>{% include "fields.html" %}</section>
+  <section class="card editor-card" aria-labelledby="options-title">
+    <h2 id="options-title">Варианты ответа</h2><p>Добавьте до 10 вариантов и отметьте правильные.</p>
+    {{ formset.management_form }}{{ formset.non_form_errors }}
+    <div id="option-rows">{% for option in formset %}{% include "option_row.html" with row=option %}{% endfor %}</div>
+    <template id="new-option">{% include "option_row.html" with row=formset.empty_form %}</template>
+    <button type="button" id="add-option" class="button" hidden>＋ Добавить вариант</button>
+    <span id="option-status" role="status"></span>
+  </section>
+  <div class="actions"><button class="button primary" type="submit">Сохранить вопрос</button><a class="button" href="{% url 'questions' %}">Отмена</a>{% if question_id %}<a class="button danger-outline" href="{% url 'question-remove' question_id %}">Удалить вопрос</a>{% endif %}</div>
+</form>
+{% endblock %}

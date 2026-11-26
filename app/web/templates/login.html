@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="card login-card">
+  <div class="tile-icon" aria-hidden="true">◈</div>
+  <h1>Вход в панель</h1>
+  <p>Введите пароль и одноразовый код из приложения-аутентификатора.</p>
+  <form method="post">
+    {% csrf_token %}{% include "fields.html" %}
+    <button type="submit" class="button primary wide">Войти <span aria-hidden="true">→</span></button>
+  </form>
+</section>
+{% endblock %}

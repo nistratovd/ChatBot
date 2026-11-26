@@ -1,0 +1,10 @@
+bind = "127.0.0.1:8443"
+workers = 2
+timeout = 20
+limit_request_line = 2048
+limit_request_fields = 40
+limit_request_field_size = 8190
+accesslog = None
+forwarded_allow_ips = "127.0.0.1,::1"
+secure_scheme_headers = {"X-FORWARDED-PROTO": "https"}
+control_socket_disable = True

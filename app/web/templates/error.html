@@ -1,0 +1,4 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="card editor"><h1>{{ title }}</h1><p>{{ description }}</p><a class="button" href="{% url 'dashboard' %}">К обзору</a></section>
+{% endblock %}
