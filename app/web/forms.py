@@ -1,5 +1,6 @@
 import json
 import re
+from datetime import datetime
 from urllib.parse import urlsplit
 
 from django import forms
@@ -132,17 +133,27 @@ class AccessForm(forms.Form):
         return self.cleaned_data["username"].removeprefix("@")
 
 
+class ScheduleDateTimeInput(forms.DateTimeInput):
+    input_type = "datetime-local"
+    supports_microseconds = True
+
+    def format_value(self, value):
+        if isinstance(value, datetime):
+            return value.isoformat(timespec="milliseconds")
+        return super().format_value(value)
+
+
 class QuizScheduleForm(forms.Form):
     active = forms.BooleanField(label="Квиз активен", required=False)
     starts_at = forms.DateTimeField(
         label="Начало",
         required=False,
-        widget=forms.DateTimeInput(format="%Y-%m-%dT%H:%M", attrs={"type": "datetime-local"}),
+        widget=ScheduleDateTimeInput(attrs={"step": "0.001"}),
     )
     ends_at = forms.DateTimeField(
         label="Окончание",
         required=False,
-        widget=forms.DateTimeInput(format="%Y-%m-%dT%H:%M", attrs={"type": "datetime-local"}),
+        widget=ScheduleDateTimeInput(attrs={"step": "0.001"}),
     )
     automatic_draw = forms.BooleanField(label="Автоматически выбрать победителей", required=False)
     min_correct_percent = forms.IntegerField(
@@ -202,6 +213,13 @@ class QuizScheduleForm(forms.Form):
 
     def clean(self):
         data = super().clean()
+        # datetime-local inputs round-trip milliseconds. Preserve any finer stored precision.
+        for field in ("starts_at", "ends_at"):
+            original = self.initial.get(field)
+            if original and data.get(field) == original.replace(
+                microsecond=original.microsecond // 1000 * 1000
+            ):
+                data[field] = original
         starts, ends = data.get("starts_at"), data.get("ends_at")
         if (starts is None) != (ends is None):
             raise forms.ValidationError("Укажите и начало, и окончание квиза.")
@@ -256,7 +274,11 @@ class TelegramAccessForm(forms.Form):
         ]
 
 
-class DraftPublicationForm(forms.Form):
+class PublicationResultForm(forms.Form):
+    drawn_at = forms.DateTimeField(widget=forms.HiddenInput)
+
+
+class PublicationChannelForm(PublicationResultForm):
     channel = forms.ChoiceField(label="Канал для публикации")
 
     def __init__(self, *args, channels, **kwargs):

@@ -97,7 +97,16 @@ class QuizScheduleTests(WebTestCase):
                     await repo.save_answer(
                         attempt_id=attempt.id, user=actor, question_id=1, option_id=1
                     )
-                await pool.execute("UPDATE quiz_access_settings SET pending_chat_id=NULL")
+                await pool.execute(
+                    "UPDATE quiz_access_settings SET pending_chat_id=NULL, pending_schedule=TRUE"
+                )
+                with self.assertRaises(QuizClosed):
+                    await repo.get_or_create_active_attempt(actor)
+                with self.assertRaises(QuizClosed):
+                    await repo.save_answer(
+                        attempt_id=attempt.id, user=actor, question_id=1, option_id=1
+                    )
+                await pool.execute("UPDATE quiz_access_settings SET pending_schedule=FALSE")
                 await pool.execute("UPDATE quiz_run_settings SET ends_at=clock_timestamp()")
                 with self.assertRaisesRegex(QuizClosed, "завершён"):
                     await repo.save_answer(
@@ -313,13 +322,47 @@ class QuizScheduleTests(WebTestCase):
                 (chat_id, title, chat_type, bot_status, event_date, update_id, can_post_messages)
             VALUES (-1001, 'Итоги', 'channel', 'administrator', NOW(), 1, TRUE)
         """)
-        self.post("/quiz/publish-draft/", {"channel": "-1002"})
+        drawn_at = self.get("/quiz/").context["publication_drawn_at"]
+        self.post("/quiz/publish-draft/", {"channel": "-1002", "drawn_at": drawn_at})
         self.assertEqual(self.sql("SELECT publication_state FROM quiz_draw_result"), [("draft",)])
-        self.post("/quiz/publish-draft/", {"channel": "-1001"})
+        self.post("/quiz/publish-draft/", {"channel": "-1001", "drawn_at": drawn_at})
         self.assertEqual(
             self.sql("SELECT publication_state, publication_chat_id FROM quiz_draw_result"),
             [("pending", -1001)],
         )
+
+    def test_publication_actions_are_bound_to_draw_and_only_safe_states_can_change_channel(self):
+        self.create_draw_result("failed", None)
+        self.log_in()
+        old = self.get("/quiz/").context["publication_drawn_at"]
+        self.sql("""
+            UPDATE quiz_draw_result SET drawn_at=drawn_at+interval '1 second';
+            INSERT INTO quiz_telegram_chats
+                (chat_id, title, chat_type, bot_status, event_date, update_id, can_post_messages)
+            VALUES (-1001, 'Новый канал', 'channel', 'administrator', NOW(), 2, TRUE)
+        """)
+        page = self.get("/quiz/")
+        current = page.context["publication_drawn_at"]
+        self.assertContains(page, "Сменить канал и отправить")
+        state_query = "SELECT publication_state, publication_chat_id FROM quiz_draw_result"
+        for stale in ({}, {"drawn_at": old}):
+            self.post("/quiz/retry-publication/", stale)
+            self.post("/quiz/publish-draft/", {**stale, "channel": "-1001"})
+            self.assertEqual(self.sql(state_query), [("failed", -100123)])
+        self.post("/quiz/retry-publication/", {"drawn_at": current})
+        self.assertEqual(self.sql(state_query), [("pending", -100123)])
+        for state in ("sending", "uncertain"):
+            self.sql("UPDATE quiz_draw_result SET publication_state=%s", (state,))
+            self.assertNotContains(self.get("/quiz/"), "Сменить канал и отправить")
+            self.post("/quiz/publish-draft/", {"drawn_at": current, "channel": "-1001"})
+            self.assertEqual(self.sql(state_query), [(state, -100123)])
+        for state in ("pending", "failed"):
+            self.sql(
+                "UPDATE quiz_draw_result SET publication_state=%s, publication_chat_id=-100123",
+                (state,),
+            )
+            self.post("/quiz/publish-draft/", {"drawn_at": current, "channel": "-1001"})
+            self.assertEqual(self.sql(state_query), [("pending", -1001)])
 
     def test_uncertain_delivery_requires_matching_telegram_channel_post(self):
         self.create_draw_result("uncertain", None)
@@ -362,12 +405,13 @@ class QuizScheduleTests(WebTestCase):
     def test_started_round_freezes_rules_but_can_be_paused(self):
         self.log_in()
         self.sql("""
-            UPDATE quiz_run_settings SET starts_at='2024-01-01T09:00Z', ends_at='2035-01-02T09:00Z';
+            UPDATE quiz_run_settings SET starts_at='2024-01-01T09:00:30.123456Z', ends_at='2035-01-02T09:00:45Z';
             INSERT INTO quiz_attempts (telegram_user_id,total_questions) VALUES (42,1)
         """)
+        self.assertContains(self.get("/quiz/"), 'value="2024-01-01T12:00:30.123"')
         form = {
-            "starts_at": "2024-01-01T12:00",
-            "ends_at": "2035-01-02T12:00",
+            "starts_at": "2024-01-01T12:00:30.123",
+            "ends_at": "2035-01-02T12:00:45",
             "min_correct_percent": 100,
             "winner_count": 1,
             "announcement_template": "Победители квиза:\n{winners}",
@@ -378,6 +422,10 @@ class QuizScheduleTests(WebTestCase):
         self.assertEqual(
             self.sql("SELECT active, winner_count, completion_message FROM quiz_run_settings"),
             [(False, 1, "Пример сообщения")],
+        )
+        self.assertEqual(
+            self.sql("SELECT starts_at FROM quiz_run_settings"),
+            [(datetime(2024, 1, 1, 9, 0, 30, 123456, tzinfo=UTC),)],
         )
 
     def test_answer_for_previous_attempt_cannot_change_current_score(self):

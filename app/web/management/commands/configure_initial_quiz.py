@@ -63,6 +63,8 @@ class Command(BaseCommand):
                         raise CommandError(
                             "Бот должен быть администратором выбранного канала или группы."
                         )
+                if schedule_requested:
+                    quiz.finish_initial_schedule()
         except quiz.QuizBusy as exc:
             raise CommandError("Квиз занят. Повторите запуск установки позже.") from exc
         self.stdout.write("Выбранные настройки квиза применены.")

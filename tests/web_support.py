@@ -28,7 +28,7 @@ class WebTestCase(TransactionTestCase):
                          quiz_attempts, answer_options, questions RESTART IDENTITY
             """)
             db.execute(
-                "UPDATE quiz_access_settings SET pending_chat_id=NULL, chat_id=NULL, denied_message='', welcome_message=''"
+                "UPDATE quiz_access_settings SET pending_schedule=FALSE, pending_chat_id=NULL, chat_id=NULL, denied_message='', welcome_message=''"
             )
             db.execute("DELETE FROM quiz_round_archive_entries")
             db.execute("DELETE FROM quiz_round_archive")

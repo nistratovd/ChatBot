@@ -7,6 +7,7 @@
   </span>
 </div>
 {% if locked %}<p class="back">Период: {{ current.starts_at|date:"d.m.Y H:i" }} — {{ current.ends_at|date:"d.m.Y H:i" }}</p>{% endif %}
+{% if current.pending_schedule %}<p role="status">Установщик ещё не применил расписание. Приём ответов приостановлен.</p>{% endif %}
 {% if result %}
   <section class="card editor" aria-labelledby="result-title">
     <h2 id="result-title">Итог розыгрыша</h2>
@@ -17,7 +18,7 @@
         <p class="pill positive">Опубликовано · сообщение {{ result.message_id }}</p>
       {% elif result.publication_state == "failed" %}
         <p>Telegram отклонил публикацию. Проверьте права бота и повторите отправку.</p>
-        <form method="post" action="{% url 'retry-publication' %}">{% csrf_token %}<button class="button" type="submit">Повторить отправку</button></form>
+        <form method="post" action="{% url 'retry-publication' %}">{% csrf_token %}<input type="hidden" name="drawn_at" value="{{ publication_drawn_at }}"><button class="button" type="submit">Повторить отправку</button></form>
       {% elif result.publication_state == "uncertain" %}
         <p>Telegram не подтвердил отправку. Проверьте канал. Если итог уже опубликован, перешлите его боту из канала. Если сообщения нет, опубликуйте точный текст ниже от имени канала.</p>
       {% elif result.publication_state == "sending" %}
@@ -27,12 +28,15 @@
       {% else %}
         <p>Сообщение ожидает публикации.</p>
       {% endif %}
-    {% else %}
-      <p>Выберите канал для отправки сохранённого итога.</p>
+    {% elif not publication_form %}
+      <p>Добавьте бота в канал и разрешите ему публиковать сообщения.</p>
+    {% endif %}
+    {% if publication_form %}
       <form method="post" action="{% url 'publish-draft' %}">
         {% csrf_token %}
-        <div class="field">{{ draft_form.channel.label_tag }}{{ draft_form.channel }}</div>
-        <button class="button" type="submit">Поставить в очередь</button>
+        <input type="hidden" name="drawn_at" value="{{ publication_drawn_at }}">
+        <div class="field">{{ publication_form.channel.label_tag }}{{ publication_form.channel }}</div>
+        <button class="button" type="submit">{% if result.channel_title %}Сменить канал и отправить{% else %}Поставить в очередь{% endif %}</button>
       </form>
     {% endif %}
     <div class="field"><label for="announcement">Сообщение для публикации</label>
@@ -52,7 +56,7 @@
     {% include "fields.html" %}
     <div class="actions"><button type="submit" class="button primary">Сохранить настройки</button></div>
   </form>
-  {% if status == "open" or status == "paused" or status == "ended" %}
+  {% if not current.pending_schedule and status != "waiting" %}
     <section class="card editor">
       <h2>Завершение вручную</h2>
       <p>Приём ответов закроется сразу. Победители будут рассчитаны по сохранённым настройкам.</p>

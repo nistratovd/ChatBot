@@ -32,10 +32,11 @@ from app.web.forms import (
     AccessForm,
     AccessLookupForm,
     ConfirmationForm,
-    DraftPublicationForm,
     ImportForm,
     LoginForm,
     OptionSet,
+    PublicationChannelForm,
+    PublicationResultForm,
     QuestionForm,
     QuizScheduleForm,
     TelegramAccessForm,
@@ -421,6 +422,13 @@ def quiz_schedule(request):
                     "После начала прохождения даты и правила розыгрыша фиксируются. "
                     "Проверьте также права бота на публикацию.",
                 )
+    publication_form = None
+    if result and result["publication_state"] in {"draft", "pending", "failed"}:
+        channels = [
+            row for row in quiz.publication_channels(None) if row[0] != result["channel_id"]
+        ]
+        if channels:
+            publication_form = PublicationChannelForm(channels=channels)
     return render(
         request,
         "quiz_schedule.html",
@@ -433,9 +441,8 @@ def quiz_schedule(request):
             "result": result,
             "locked": locked,
             "time_zone": settings.TIME_ZONE,
-            "draft_form": DraftPublicationForm(channels=quiz.publication_channels(None))
-            if result and result["publication_state"] == "draft"
-            else None,
+            "publication_form": publication_form,
+            "publication_drawn_at": result["drawn_at"].isoformat() if result else "",
         },
     )
 
@@ -625,33 +632,43 @@ def close_quiz(request):
         audit("quiz_manual_draw_requested", request)
         messages.success(request, "Приём ответов завершён. Бот подготовит итог.")
     else:
-        messages.error(request, "Раунд изменился или уже закрыт. Обновите страницу и проверьте расписание.")
+        messages.error(
+            request, "Раунд изменился или уже закрыт. Обновите страницу и проверьте расписание."
+        )
     return redirect("quiz-schedule")
 
 
 @require_POST
 def publish_draft(request):
-    form = DraftPublicationForm(request.POST, channels=quiz.publication_channels(None))
+    form = PublicationChannelForm(request.POST, channels=quiz.publication_channels(None))
     queued = False
     if form.is_valid():
         try:
-            queued = quiz.queue_draft_publication(form.cleaned_data["channel"])
+            queued = quiz.queue_publication(
+                form.cleaned_data["channel"], form.cleaned_data["drawn_at"]
+            )
         except (DatabaseError, quiz.QuizBusy):
             audit("quiz_draft_queue_failed", request)
     if queued:
         audit("quiz_draft_queued", request)
         messages.success(request, "Итог поставлен в очередь публикации.")
     else:
-        messages.error(request, "Не удалось поставить итог в очередь. Проверьте права бота.")
+        messages.error(
+            request,
+            "Не удалось поставить итог в очередь. Обновите страницу и проверьте права бота.",
+        )
     return redirect("quiz-schedule")
 
 
 @require_POST
 def retry_publication(request):
-    try:
-        queued = quiz.retry_publication()
-    except (DatabaseError, quiz.QuizBusy):
-        queued = False
+    form = PublicationResultForm(request.POST)
+    queued = False
+    if form.is_valid():
+        try:
+            queued = quiz.retry_publication(form.cleaned_data["drawn_at"])
+        except (DatabaseError, quiz.QuizBusy):
+            audit("quiz_publication_retry_failed", request)
     if queued:
         audit("quiz_publication_retry", request)
         messages.success(request, "Итог поставлен в очередь повторной отправки.")

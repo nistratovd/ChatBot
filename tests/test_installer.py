@@ -1,4 +1,7 @@
+import asyncio
 import json
+import os
+import time
 from datetime import UTC, datetime, timedelta
 from io import StringIO
 from pathlib import Path
@@ -6,10 +9,13 @@ from stat import S_IMODE
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
+from aiogram.methods import GetMe, GetUpdates
 from django.core.management import CommandError, call_command
 
+from app.bot import record_poll
+from app.bot_health import is_ready
 from scripts import install
 from tests.web_support import WebTestCase
 
@@ -42,10 +48,42 @@ class InstallerTests(TestCase):
                     "--wait",
                     "--wait-timeout",
                     "120",
+                    "postgres",
                 ),
                 [call.args for call in command.call_args_list],
             )
             self.assertIsNone(json.loads((Path(folder) / "installer.json").read_text())["web"])
+
+    def test_readiness_tracks_successful_polling(self):
+        with TemporaryDirectory() as folder:
+            marker = Path(folder) / "ready"
+            request = AsyncMock(return_value=[])
+            with patch.dict(os.environ, {"BOT_READY_FILE": str(marker)}):
+                asyncio.run(record_poll(request, None, GetMe()))
+                self.assertFalse(is_ready())
+                request.side_effect = TimeoutError
+                with self.assertRaises(TimeoutError):
+                    asyncio.run(record_poll(request, None, GetUpdates()))
+                self.assertFalse(is_ready())
+                request.side_effect = None
+                self.assertEqual(asyncio.run(record_poll(request, None, GetUpdates())), [])
+                self.assertTrue(is_ready())
+                expired = time.time() - 61
+                os.utime(marker, (expired, expired))
+                self.assertFalse(is_ready())
+
+    def test_bot_readiness_requires_successful_probe(self):
+        command = ["sudo", "docker", "compose"]
+        with (
+            patch.object(install, "run", return_value=SimpleNamespace(returncode=1)) as probe,
+            patch.object(install.time, "sleep"),
+        ):
+            with self.assertRaisesRegex(install.InstallError, "не получает обновления"):
+                install.verify_bot(command)
+            self.assertEqual(probe.call_count, 15)
+            probe.return_value.returncode = 0
+            install.verify_bot(command)
+            self.assertEqual(probe.call_count, 16)
 
     def test_cached_token_survives_outage_but_rotation_requires_validation(self):
         config = {}
@@ -114,7 +152,7 @@ class InstallerTests(TestCase):
                 return_value={
                     "web": {"WEB_BIND": "127.0.0.1:8443"},
                     "mode": "proxy",
-                    "quiz": ["--membership-chat", "-100111"],
+                    "quiz": ["--starts-at", "2035-01-01T12:00+03:00"],
                 },
             ),
             patch.object(install, "bot_credentials", return_value="synthetic-db"),
@@ -124,6 +162,7 @@ class InstallerTests(TestCase):
             patch.object(install, "setup_web", side_effect=(False, True, True)),
             patch.object(install, "install_systemd") as systemd,
             patch.object(install, "verify_web"),
+            patch.object(install, "verify_bot"),
         ):
             args = SimpleNamespace(build_ca=None, skip_quiz_settings=False)
             state = Path(folder) / "installer.json"
@@ -131,13 +170,15 @@ class InstallerTests(TestCase):
                 install.install(args, "operator")
             commands = command.call_args_list
             guard = next(i for i, c in enumerate(commands) if "psql" in c.args)
-            self.assertIn("pending_chat_id", commands[guard].kwargs["stdin"])
+            self.assertIn("pending_schedule", commands[guard].kwargs["stdin"])
+            self.assertIn("has_schedule=true", commands[guard].args)
+            self.assertIn("target=0", commands[guard].args)
             self.assertTrue(any("stop" in c.args and "bot" in c.args for c in commands[:guard]))
             self.assertTrue(
-                any("up" in c.args and c.args[-1] == "120" for c in commands[guard + 1 :])
+                any("up" in c.args and c.args[-1] == "bot" for c in commands[guard + 1 :])
             )
             initial = json.loads(state.read_text())
-            self.assertEqual(initial["quiz"], ["--membership-chat", "-100111"])
+            self.assertEqual(initial["quiz"], ["--starts-at", "2035-01-01T12:00+03:00"])
             install.install(args, "operator")
             latest = json.loads(state.read_text())
             self.assertEqual(latest["quiz"], [])
@@ -154,7 +195,7 @@ class InitialQuizTests(WebTestCase):
                 (chat_id, title, chat_type, bot_status, event_date, update_id, can_post_messages)
             VALUES (-1001, 'Synthetic channel', 'channel', 'administrator', NOW(), 1, true)
         """)
-        self.sql("UPDATE quiz_access_settings SET pending_chat_id=-1001")
+        self.sql("UPDATE quiz_access_settings SET pending_schedule=TRUE, pending_chat_id=-1001")
         start = datetime.now(UTC) + timedelta(days=1)
         end = start + timedelta(hours=1)
         args = (
@@ -175,7 +216,10 @@ class InitialQuizTests(WebTestCase):
             self.sql("SELECT automatic_draw, publication_chat_id FROM quiz_run_settings"),
             [(False, None)],
         )
-        self.assertEqual(self.sql("SELECT pending_chat_id FROM quiz_access_settings"), [(-1001,)])
+        self.assertEqual(
+            self.sql("SELECT pending_chat_id, pending_schedule FROM quiz_access_settings"),
+            [(-1001, True)],
+        )
         for _ in range(2):
             call_command(
                 "configure_initial_quiz", *args, "--membership-chat", "-1001", stdout=StringIO()
@@ -187,5 +231,6 @@ class InitialQuizTests(WebTestCase):
             [(True, 90, 2, -1001)],
         )
         self.assertEqual(
-            self.sql("SELECT chat_id, pending_chat_id FROM quiz_access_settings"), [(-1001, None)]
+            self.sql("SELECT chat_id, pending_chat_id, pending_schedule FROM quiz_access_settings"),
+            [(-1001, None, False)],
         )

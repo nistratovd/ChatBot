@@ -10,6 +10,7 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatType, ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Command, CommandStart
+from aiogram.methods import GetUpdates
 from aiogram.types import (
     BotCommand,
     CallbackQuery,
@@ -19,6 +20,7 @@ from aiogram.types import (
     ReplyKeyboardRemove,
 )
 
+from app.bot_health import readiness_file
 from app.config import get_settings
 from app.database import create_pool
 from app.keyboards import (
@@ -341,11 +343,20 @@ async def _send_question(
             await remember_bot_message(repo, sent, user_id)
 
 
+async def record_poll(make_request, bot, method):
+    response = await make_request(bot, method)
+    if isinstance(method, GetUpdates) and (path := readiness_file()) is not None:
+        path.touch()
+    return response
+
+
 async def main() -> None:
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    if (path := readiness_file()) is not None:
+        path.unlink(missing_ok=True)
     settings = get_settings()
     pool = await create_pool()
     await apply_schema(pool)
@@ -354,6 +365,7 @@ async def main() -> None:
         token=settings.bot_token.get_secret_value(),
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
+    bot.session.middleware(record_poll)
     dispatcher = Dispatcher(repo=QuizRepository(pool))
     dispatcher.include_router(router)
     await bot.set_my_commands(BOT_COMMANDS)

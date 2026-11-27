@@ -590,6 +590,65 @@ def store_state(path, config):
         temp.replace(path)
 
 
+def prepare_quiz_gate(command, target, pending_schedule, skip):
+    migration = (ROOT / "app/sql/002_telegram_access.sql").read_text(encoding="utf-8")
+    run(
+        *command,
+        "exec",
+        "-T",
+        "postgres",
+        "psql",
+        "-X",
+        "-1",
+        "-v",
+        "ON_ERROR_STOP=1",
+        "-v",
+        f"target={target or 0}",
+        "-v",
+        f"has_schedule={str(pending_schedule).lower()}",
+        "-v",
+        f"skip_schedule={str(skip).lower()}",
+        "-U",
+        "quiz",
+        "-d",
+        "quiz_bot",
+        "-f",
+        "-",
+        stdin=migration
+        + """
+            UPDATE public.quiz_access_settings
+            SET pending_chat_id=CASE
+                    WHEN :'target'::bigint <> 0 AND chat_id IS DISTINCT FROM :'target'::bigint
+                    THEN :'target'::bigint ELSE pending_chat_id END,
+                pending_schedule=CASE WHEN :'has_schedule'::boolean THEN NOT :'skip_schedule'::boolean
+                                      ELSE pending_schedule END
+            WHERE singleton;
+        """,
+    )
+
+
+def verify_bot(command):
+    for attempt in range(15):
+        result = run(
+            *command,
+            "exec",
+            "-T",
+            "bot",
+            "python",
+            "-m",
+            "app.bot_health",
+            capture=True,
+            check=False,
+        )
+        if result.returncode == 0:
+            return
+        if attempt < 14:
+            time.sleep(2)
+    raise InstallError(
+        "Бот пока не получает обновления Telegram. Проверьте журнал: sudo docker compose logs bot."
+    )
+
+
 def install(args, account):
     state = CONFIG / "installer.json"
     run("sudo", "-v")
@@ -637,45 +696,25 @@ def install(args, account):
             "-f",
             "compose.build-ca.yaml",
         ]
-    quiz_options = config.get("quiz", [])
-    if "--membership-chat" in quiz_options:
-        target = quiz_options[quiz_options.index("--membership-chat") + 1]
-        if not chat_id(target):
-            raise InstallError("Некорректный ID чата в настройках установки.")
+    options = config.get("quiz", [])
+    pending_schedule = "--starts-at" in options
+    target = (
+        options[options.index("--membership-chat") + 1] if "--membership-chat" in options else ""
+    )
+    if target and not chat_id(target):
+        raise InstallError("Некорректный ID чата в настройках установки.")
+    if pending_schedule or target:
         run(*command, "stop", "bot")
-        run(*command, "up", "-d", "--build", "--wait", "--wait-timeout", "120", "postgres")
-        migration = (ROOT / "app/sql/002_telegram_access.sql").read_text(encoding="utf-8")
-        run(
-            *command,
-            "exec",
-            "-T",
-            "postgres",
-            "psql",
-            "-X",
-            "-1",
-            "-v",
-            "ON_ERROR_STOP=1",
-            "-v",
-            f"target={target}",
-            "-U",
-            "quiz",
-            "-d",
-            "quiz_bot",
-            "-f",
-            "-",
-            stdin=migration
-            + """
-                UPDATE public.quiz_access_settings SET pending_chat_id=:'target'::bigint
-                WHERE singleton AND chat_id IS DISTINCT FROM :'target'::bigint;
-            """,
-        )
-    if args.skip_quiz_settings and quiz_options:
+    run(*command, "up", "-d", "--build", "--wait", "--wait-timeout", "120", "postgres")
+    if pending_schedule or target:
+        prepare_quiz_gate(command, target, pending_schedule, args.skip_quiz_settings)
+    if args.skip_quiz_settings and options:
         config["quiz"] = []
         store_state(state, config)
-    run(*command, "up", "-d", "--build", "--wait", "--wait-timeout", "120")
-    run(*command, "exec", "-T", "postgres", "pg_isready", "-U", "quiz", "-d", "quiz_bot")
+    run(*command, "up", "-d", "--build", "bot")
     if not config["web"]:
-        print("Бот и PostgreSQL запущены. Проверьте /start в личном чате с ботом.")
+        verify_bot(command)
+        print("Бот получает обновления Telegram. Проверьте /start в личном чате с ботом.")
         return
 
     quiz_configured = setup_web(config)
@@ -689,11 +728,12 @@ def install(args, account):
         )
     if not quiz_configured:
         print(
-            "Настройки квиза ожидают прав бота в Telegram. Проверьте права и повторите установку."
+            "Настройки квиза ещё не применены. Проверьте расписание и права бота, затем повторите установку."
         )
     verify_web(config)
     if not quiz_configured:
         raise InstallError("Панель работает. Выбранные настройки квиза пока не применены.")
+    verify_bot(command)
     print("Установка завершена. Войдите в панель, загрузите вопросы и проверьте /start в Telegram.")
 
 

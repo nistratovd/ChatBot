@@ -314,7 +314,8 @@ def quiz_schedule():
     with cursor() as db:
         db.execute("""
             SELECT active, starts_at, ends_at, automatic_draw, min_correct_percent,
-                   winner_count, announcement_template, publication_chat_id, completion_message, draw_requested, revision::text, CASE
+                   winner_count, announcement_template, publication_chat_id, completion_message, draw_requested, revision::text,
+                   (SELECT pending_schedule FROM quiz_access_settings WHERE singleton), CASE
                     WHEN draw_requested THEN 'ended'
                     WHEN NOT active THEN 'paused'
                     WHEN starts_at > clock_timestamp() THEN 'waiting'
@@ -323,9 +324,9 @@ def quiz_schedule():
                    END
             FROM quiz_run_settings WHERE singleton
         """)
-        *fields, draw_requested, revision, status = db.fetchone()
+        *fields, draw_requested, revision, pending_schedule, status = db.fetchone()
         db.execute("""
-            SELECT r.eligible_count, jsonb_array_length(r.winners), r.announcement, r.min_correct_percent,
+            SELECT r.drawn_at, r.publication_chat_id, r.eligible_count, jsonb_array_length(r.winners), r.announcement, r.min_correct_percent,
                    r.requested_count, r.publication_state, r.telegram_message_id, c.title, c.can_post_messages,
                    r.publication_chat_id IS NOT NULL AND r.drawn_at < clock_timestamp() - interval '5 minutes',
                    ARRAY(SELECT (w.value->>'telegram_user_id')::bigint
@@ -335,6 +336,8 @@ def quiz_schedule():
         """)
         row = db.fetchone()
     result_fields = (
+        "drawn_at",
+        "channel_id",
         "eligible",
         "count",
         "announcement",
@@ -349,9 +352,15 @@ def quiz_schedule():
     )
     result = dict(zip(result_fields, row, strict=True)) if row else None
     current = dict(zip(SCHEDULE_FIELDS, fields, strict=True))
+    current["pending_schedule"] = pending_schedule
     current["revision"] = revision
     current["draw_requested"] = draw_requested
     return current, status, result
+
+
+def finish_initial_schedule():
+    with cursor(lock_quiz=True) as db:
+        db.execute("UPDATE quiz_access_settings SET pending_schedule=FALSE WHERE pending_schedule")
 
 
 def publication_channels(selected):
@@ -531,6 +540,7 @@ def request_draw(revision):
                 ends_at=LEAST(s.ends_at, timing.now)
             FROM timing
             WHERE s.singleton AND s.revision::text=%s AND NOT s.draw_requested
+              AND NOT (SELECT pending_schedule FROM quiz_access_settings WHERE singleton)
               AND (s.starts_at IS NULL OR s.starts_at < timing.now)
               AND NOT EXISTS (SELECT 1 FROM quiz_draw_result)
               AND (s.starts_at IS NOT NULL OR EXISTS (SELECT 1 FROM quiz_attempts))
@@ -540,27 +550,32 @@ def request_draw(revision):
         return db.rowcount == 1
 
 
-def queue_draft_publication(chat_id):
+def queue_publication(chat_id, expected_draw):
     with cursor(lock_quiz=True) as db:
         db.execute(
             """
             UPDATE quiz_draw_result r
-            SET publication_chat_id=c.chat_id, publication_state='pending', next_publish_at=NULL
+            SET publication_chat_id=c.chat_id, publication_state='pending',
+                next_publish_at=NULL, rights_checked_at=NULL
             FROM quiz_telegram_chats c
             WHERE c.chat_id=%s AND c.chat_type='channel' AND c.can_post_messages
-              AND r.publication_state='draft' AND r.telegram_message_id IS NULL
+              AND r.drawn_at=%s AND r.publication_state IN ('draft', 'pending', 'failed')
+              AND c.chat_id IS DISTINCT FROM r.publication_chat_id AND r.telegram_message_id IS NULL
             """,
-            (chat_id,),
+            (chat_id, expected_draw),
         )
         return db.rowcount == 1
 
 
-def retry_publication():
+def retry_publication(expected_draw):
     with cursor(lock_quiz=True) as db:
-        db.execute("""
+        db.execute(
+            """
             UPDATE quiz_draw_result SET publication_state='pending', next_publish_at=NULL
-            WHERE publication_state='failed' AND telegram_message_id IS NULL
-        """)
+            WHERE drawn_at=%s AND publication_state='failed' AND telegram_message_id IS NULL
+            """,
+            (expected_draw,),
+        )
         return db.rowcount == 1
 
 

@@ -12,7 +12,7 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U quiz -d quiz_bot"]
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "quiz", "-d", "quiz_bot"]
       interval: 5s
       timeout: 3s
       retries: 20
@@ -28,7 +28,14 @@ services:
     env_file:
       - .env
     network_mode: "service:postgres"
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.bot_health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
     environment:
+      BOT_READY_FILE: /tmp/quizbot-ready
       DATABASE_URL: postgresql://quiz:${POSTGRES_PASSWORD:-quiz_password}@127.0.0.1:5432/quiz_bot
     security_opt:
       - no-new-privileges:true
