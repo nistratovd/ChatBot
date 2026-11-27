@@ -4,3 +4,8 @@ GRANT SELECT ON questions, answer_options, quiz_attempts, user_answers,
     successful_users, quiz_allowed_users TO :"web_role";
 GRANT INSERT, UPDATE, DELETE ON questions, answer_options, quiz_allowed_users TO :"web_role";
 GRANT USAGE ON SEQUENCE questions_id_seq, answer_options_id_seq TO :"web_role";
+GRANT SELECT ON quiz_telegram_chats, quiz_access_settings TO :"web_role";
+GRANT UPDATE (chat_id, denied_message, welcome_message) ON quiz_access_settings TO :"web_role";
+GRANT SELECT ON quiz_run_settings, quiz_draw_result TO :"web_role";
+GRANT UPDATE (active, starts_at, ends_at, automatic_draw, min_correct_percent, winner_count, announcement_template, publication_chat_id)
+    ON quiz_run_settings TO :"web_role";

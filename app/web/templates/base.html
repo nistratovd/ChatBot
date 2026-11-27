@@ -16,6 +16,7 @@
       <a href="{% url 'dashboard' %}" class="brand"><span class="brand-icon" aria-hidden="true"><i></i><i></i><i></i></span><span>QuizBot<small>Панель управления</small></span></a>
       <nav aria-label="Разделы панели">
         <a href="{% url 'dashboard' %}" {% if section == 'dashboard' %}aria-current="page"{% endif %}><span class="nav-icon" aria-hidden="true">▦</span>Обзор</a>
+        <a href="{% url 'quiz-schedule' %}" {% if section == 'schedule' %}aria-current="page"{% endif %}><span class="nav-icon" aria-hidden="true">◷</span>Квиз</a>
         <a href="{% url 'questions' %}" {% if section == 'questions' %}aria-current="page"{% endif %}><span class="nav-icon" aria-hidden="true">☷</span>Вопросы</a>
         <a href="{% url 'report' 'attempts' %}" {% if section == 'reports' %}aria-current="page"{% endif %}><span class="nav-icon" aria-hidden="true">▤</span>Результаты</a>
         <a href="{% url 'access' %}" {% if section == 'access' %}aria-current="page"{% endif %}><span class="nav-icon" aria-hidden="true">◈</span>Доступ</a>

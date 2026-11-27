@@ -15,7 +15,8 @@
   <section class="card access-summary" aria-labelledby="access-title">
     <span class="tile-icon" aria-hidden="true">◈</span>
     <div><h2 id="access-title">Доступ к квизу</h2>
-    {% if access_count %}<p class="pill protected">Только по списку</p><p>Участников в списке: {{ access_count }}</p>
+    {% if membership_enabled %}<p class="pill protected">По членству в Telegram</p>{% if access_count %}<p>Также проверяется список по Telegram ID.</p>{% endif %}
+    {% elif access_count %}<p class="pill protected">Только по списку</p><p>Участников в списке: {{ access_count }}</p>
     {% else %}<p class="pill positive">Открыт для всех</p><p>Любой пользователь Telegram может начать опрос.</p>{% endif %}</div>
     <a class="text-link" href="{% url 'access' %}">Настроить доступ <span aria-hidden="true">→</span></a>
   </section>
@@ -23,7 +24,7 @@
 <div class="metrics">
   <a class="card metric" href="{% url 'questions' %}"><span class="tile-icon" aria-hidden="true">☷</span><span>Активные вопросы<strong>{{ question_count }}</strong></span></a>
   <a class="card metric" href="{% url 'report' 'attempts' %}"><span class="tile-icon green" aria-hidden="true">▤</span><span>Все попытки<strong>{{ attempt_count }}</strong></span></a>
-  <a class="card metric" href="{% url 'report' 'winners' %}"><span class="tile-icon amber" aria-hidden="true">✧</span><span>Победители<strong>{{ winner_count }}</strong></span></a>
+  <a class="card metric" href="{% url 'report' 'winners' %}"><span class="tile-icon amber" aria-hidden="true">✧</span><span>Без ошибок<strong>{{ winner_count }}</strong></span></a>
 </div>
 <section class="card table-card" aria-labelledby="latest-title">
   <div class="card-heading"><div><h2 id="latest-title">Последние попытки</h2><p>До пяти последних записей из Telegram.</p></div><a class="text-link" href="{% url 'report' 'attempts' %}">Все попытки <span aria-hidden="true">→</span></a></div>

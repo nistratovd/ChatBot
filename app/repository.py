@@ -1,6 +1,7 @@
 import asyncio
 import json
 from collections.abc import Iterable
+from datetime import datetime
 from pathlib import Path
 
 import asyncpg
@@ -8,6 +9,8 @@ from aiogram.types import User
 
 from app.locks import QUIZ_EXCLUSIVE_LOCK, QUIZ_SHARED_LOCK
 from app.models import AllowedUser, AnswerOption, Attempt, Question
+from app.quiz_access import AccessPolicy
+from app.quiz_run import PublicationInProgress, SavedAnswer, require_open_quiz
 
 
 class QuizRepository:
@@ -16,18 +19,49 @@ class QuizRepository:
     def __init__(self, pool: asyncpg.Pool) -> None:
         self.pool = pool
 
-    async def is_user_allowed(self, user_id: int) -> bool:
-        """Проверяет доступ к квизу: пустой allowlist означает открытый опрос."""
-
-        return await self.pool.fetchval(
+    async def access_policy(self, user_id: int) -> AccessPolicy:
+        row = await self.pool.fetchrow(
             """
-            SELECT NOT EXISTS(SELECT 1 FROM quiz_allowed_users)
-                OR EXISTS(
-                    SELECT 1 FROM quiz_allowed_users
-                    WHERE telegram_user_id=$1
-                )
+            SELECT NOT EXISTS (SELECT 1 FROM quiz_allowed_users)
+                       OR EXISTS (SELECT 1 FROM quiz_allowed_users WHERE telegram_user_id=$1),
+                   s.chat_id, COALESCE(c.bot_status = 'administrator', FALSE),
+                   s.denied_message, s.welcome_message
+            FROM quiz_access_settings s
+            LEFT JOIN quiz_telegram_chats c ON c.chat_id=s.chat_id
+            WHERE s.singleton
             """,
             user_id,
+        )
+        return AccessPolicy(*row)
+
+    async def record_telegram_chat(
+        self,
+        *,
+        chat_id: int,
+        title: str,
+        chat_type: str,
+        status: str,
+        can_post_messages: bool,
+        event_date: datetime,
+        update_id: int,
+    ) -> None:
+        await self.pool.execute(
+            """
+            INSERT INTO quiz_telegram_chats (chat_id, title, chat_type, bot_status, event_date, update_id, can_post_messages)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            ON CONFLICT (chat_id) DO UPDATE SET title=EXCLUDED.title, chat_type=EXCLUDED.chat_type,
+                bot_status=EXCLUDED.bot_status, event_date=EXCLUDED.event_date, update_id=EXCLUDED.update_id,
+                can_post_messages=EXCLUDED.can_post_messages
+            WHERE (quiz_telegram_chats.event_date, quiz_telegram_chats.update_id)
+                < (EXCLUDED.event_date, EXCLUDED.update_id)
+            """,
+            chat_id,
+            title,
+            chat_type,
+            status,
+            event_date,
+            update_id,
+            can_post_messages,
         )
 
     async def sync_allowed_user_profile(self, user: User) -> None:
@@ -139,12 +173,6 @@ class QuizRepository:
             user_id,
         )
 
-    async def has_completed_quiz(self, user_id: int) -> bool:
-        return await self.pool.fetchval(
-            "SELECT EXISTS(SELECT 1 FROM quiz_attempts WHERE telegram_user_id=$1 AND completed_at IS NOT NULL)",
-            user_id,
-        )
-
     async def is_user_voting(self, user_id: int) -> bool:
         return await self.pool.fetchval(
             """
@@ -164,13 +192,15 @@ class QuizRepository:
         )
 
     async def get_or_create_active_attempt(self, user: User) -> Attempt | None:
-        completed = await self.has_completed_quiz(user.id)
-        if completed:
-            return None
-
         async with self.pool.acquire() as conn, conn.transaction():
             await conn.execute(QUIZ_SHARED_LOCK)
             await conn.execute("SELECT pg_advisory_xact_lock($1)", user.id)
+            started_at = await require_open_quiz(conn)
+            if await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM quiz_attempts WHERE telegram_user_id=$1 AND completed_at IS NOT NULL)",
+                user.id,
+            ):
+                return None
             row = await conn.fetchrow(
                 """
                 SELECT id, telegram_user_id, completed_at, total_questions, correct_answers, is_all_correct
@@ -186,9 +216,9 @@ class QuizRepository:
                 row = await conn.fetchrow(
                     """
                     INSERT INTO quiz_attempts (
-                        telegram_user_id, username, first_name, last_name, total_questions
+                        telegram_user_id, username, first_name, last_name, total_questions, started_at
                     )
-                    VALUES ($1, $2, $3, $4, $5)
+                    VALUES ($1, $2, $3, $4, $5, $6)
                     RETURNING id, telegram_user_id, completed_at, total_questions, correct_answers, is_all_correct
                     """,
                     user.id,
@@ -196,6 +226,7 @@ class QuizRepository:
                     user.first_name,
                     user.last_name,
                     total_questions,
+                    started_at,
                 )
             else:
                 row = await _refresh_unanswered_attempt_total(conn, row)
@@ -245,11 +276,13 @@ class QuizRepository:
         user: User,
         question_id: int,
         option_id: int,
-    ) -> bool | None:
-        """Сохраняет ответ. Возвращает correctness или None, если ответ уже есть/некорректен."""
+    ) -> SavedAnswer | None:
+        """Сохраняет ответ и завершает попытку в той же транзакции."""
 
         async with self.pool.acquire() as conn, conn.transaction():
             await conn.execute(QUIZ_SHARED_LOCK)
+            await conn.execute("SELECT pg_advisory_xact_lock($1)", user.id)
+            answered_at = await require_open_quiz(conn)
             active_attempt = await conn.fetchval(
                 """
                 SELECT EXISTS(
@@ -294,9 +327,9 @@ class QuizRepository:
             inserted = await conn.fetchrow(
                 """
                 INSERT INTO user_answers (
-                    attempt_id, telegram_user_id, question_id, option_id, is_correct
+                    attempt_id, telegram_user_id, question_id, option_id, is_correct, answered_at
                 )
-                VALUES ($1, $2, $3, $4, $5)
+                VALUES ($1, $2, $3, $4, $5, $6)
                 ON CONFLICT (attempt_id, question_id) DO NOTHING
                 RETURNING is_correct
                 """,
@@ -305,6 +338,7 @@ class QuizRepository:
                 question_id,
                 option_id,
                 option["is_correct"],
+                answered_at,
             )
             if inserted is None:
                 return None
@@ -314,56 +348,59 @@ class QuizRepository:
                     "UPDATE quiz_attempts SET correct_answers = correct_answers + 1 WHERE id=$1",
                     attempt_id,
                 )
-            return bool(inserted["is_correct"])
+            completed = await _complete_attempt(conn, attempt_id, user, answered_at)
+            return SavedAnswer(bool(inserted["is_correct"]), completed)
 
-    async def complete_attempt_if_finished(self, attempt_id: int, user: User) -> bool:
-        async with self.pool.acquire() as conn, conn.transaction():
-            await conn.execute(QUIZ_SHARED_LOCK)
-            stats = await conn.fetchrow(
-                """
-                SELECT
-                    qa.total_questions,
-                    qa.correct_answers,
-                    COUNT(ua.id)::int AS answered_count
-                FROM quiz_attempts qa
-                LEFT JOIN user_answers ua ON ua.attempt_id = qa.id
-                WHERE qa.id=$1 AND qa.telegram_user_id=$2 AND qa.completed_at IS NULL
-                GROUP BY qa.id
-                """,
-                attempt_id,
-                user.id,
-            )
-            if stats is None or stats["answered_count"] < stats["total_questions"]:
-                return False
 
-            is_all_correct = stats["total_questions"] > 0 and (
-                stats["correct_answers"] == stats["total_questions"]
+async def _complete_attempt(conn, attempt_id: int, user: User, answered_at: datetime) -> bool:
+    stats = await conn.fetchrow(
+        """
+        SELECT
+            qa.total_questions,
+            qa.correct_answers,
+            COUNT(ua.id)::int AS answered_count
+        FROM quiz_attempts qa
+        LEFT JOIN user_answers ua ON ua.attempt_id = qa.id
+        WHERE qa.id=$1 AND qa.telegram_user_id=$2 AND qa.completed_at IS NULL
+        GROUP BY qa.id
+        """,
+        attempt_id,
+        user.id,
+    )
+    if stats is None or stats["answered_count"] < stats["total_questions"]:
+        return False
+
+    is_all_correct = stats["total_questions"] > 0 and (
+        stats["correct_answers"] == stats["total_questions"]
+    )
+    await conn.execute(
+        """
+        UPDATE quiz_attempts
+        SET completed_at=$3, is_all_correct=$2, username=$4
+        WHERE id=$1 AND completed_at IS NULL
+        """,
+        attempt_id,
+        is_all_correct,
+        answered_at,
+        user.username,
+    )
+    if is_all_correct:
+        await conn.execute(
+            """
+            INSERT INTO successful_users (
+                telegram_user_id, attempt_id, username, first_name, last_name, completed_at
             )
-            await conn.execute(
-                """
-                UPDATE quiz_attempts
-                SET completed_at=NOW(), is_all_correct=$2
-                WHERE id=$1 AND completed_at IS NULL
-                """,
-                attempt_id,
-                is_all_correct,
-            )
-            if is_all_correct:
-                await conn.execute(
-                    """
-                    INSERT INTO successful_users (
-                        telegram_user_id, attempt_id, username, first_name, last_name, completed_at
-                    )
-                    VALUES ($1, $2, $3, $4, $5, NOW())
-                    ON CONFLICT (telegram_user_id) DO NOTHING
-                    """,
-                    user.id,
-                    attempt_id,
-                    user.username,
-                    user.first_name,
-                    user.last_name,
-                )
-            return True
+            VALUES ($1, $2, $3, $4, $5, $6)
+            ON CONFLICT (telegram_user_id) DO NOTHING
+            """,
+            user.id,
+            attempt_id,
+            user.username,
+            user.first_name,
+            user.last_name,
+            answered_at,
+        )
+    return True
 
 
 async def _count_active_questions(conn: asyncpg.Connection) -> int:
@@ -398,10 +435,21 @@ async def _refresh_unanswered_attempt_total(
     return refreshed or row
 
 
-async def apply_schema(pool: asyncpg.Pool, sql_path: Path = Path("app/sql/001_init.sql")) -> None:
-    schema_sql = await asyncio.to_thread(sql_path.read_text, encoding="utf-8")
-    async with pool.acquire() as conn:
-        await conn.execute(schema_sql)
+async def apply_schema(pool: asyncpg.Pool, sql_path: Path | None = None) -> None:
+    paths = (
+        (sql_path,)
+        if sql_path
+        else (
+            Path("app/sql/001_init.sql"),
+            Path("app/sql/002_telegram_access.sql"),
+            Path("app/sql/003_quiz_schedule.sql"),
+            Path("app/sql/004_draw_publication.sql"),
+        )
+    )
+    async with pool.acquire() as conn, conn.transaction():
+        for path in paths:
+            schema_sql = await asyncio.to_thread(path.read_text, encoding="utf-8")
+            await conn.execute(schema_sql)
 
 
 async def reset_database(pool: asyncpg.Pool, *, include_questions: bool = False) -> None:
@@ -430,7 +478,13 @@ async def reset_database(pool: asyncpg.Pool, *, include_questions: bool = False)
 
     async with pool.acquire() as conn, conn.transaction():
         await conn.execute(QUIZ_EXCLUSIVE_LOCK)
+        if await conn.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM quiz_draw_result WHERE publication_state='sending')"
+        ):
+            raise PublicationInProgress
         await conn.execute(truncate_sql)
+        await conn.execute("DELETE FROM quiz_draw_result")
+        await conn.execute("UPDATE quiz_run_settings SET active=FALSE WHERE ends_at IS NOT NULL")
 
 
 async def seed_questions(pool: asyncpg.Pool, json_path: Path) -> None:

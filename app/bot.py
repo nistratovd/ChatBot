@@ -7,12 +7,13 @@ from contextlib import suppress
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ParseMode
+from aiogram.enums import ChatType, ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     BotCommand,
     CallbackQuery,
+    InaccessibleMessage,
     Message,
     ReplyKeyboardMarkup,
     ReplyKeyboardRemove,
@@ -27,10 +28,14 @@ from app.keyboards import (
     restart_keyboard,
 )
 from app.models import AnswerOption, Question
+from app.quiz_run import QuizClosed, run_automatic_draws
 from app.repository import QuizRepository, apply_schema
 from app.security import escape_html_text
+from app.telegram_access import denial_reason, record_bot_membership
 
 router = Router(name="quiz")
+router.message.filter(F.chat.type == ChatType.PRIVATE)
+router.my_chat_member.register(record_bot_membership)
 logger = logging.getLogger(__name__)
 
 BOT_COMMANDS = [BotCommand(command="start", description="Перезапуск")]
@@ -43,10 +48,18 @@ async def start_quiz(message: Message, repo: QuizRepository) -> None:
 
     await clear_chat_on_restart(message, repo)
 
-    if not await ensure_quiz_access(message, repo):
+    policy = await repo.access_policy(message.from_user.id)
+    denied = await denial_reason(message.bot, repo, message.from_user.id, policy)
+    if denied:
+        await send_access_notice(message, repo, message.from_user.id, denied)
         return
+    await repo.sync_allowed_user_profile(message.from_user)
 
-    attempt = await repo.get_or_create_active_attempt(message.from_user)
+    try:
+        attempt = await repo.get_or_create_active_attempt(message.from_user)
+    except QuizClosed as exc:
+        await send_access_notice(message, repo, message.from_user.id, str(exc))
+        return
     if attempt is None:
         sent = await message.answer_photo(
             photo="https://lassie.ru/upload/konkurs/images/ups.png?v",
@@ -56,6 +69,10 @@ async def start_quiz(message: Message, repo: QuizRepository) -> None:
         )
         await remember_bot_message(repo, sent, message.from_user.id)
         return
+
+    if policy.welcome_message:
+        sent = await message.answer(escape_html_text(policy.welcome_message), protect_content=True)
+        await remember_bot_message(repo, sent, message.from_user.id)
 
     if attempt.total_questions == 0:
         sent = await message.answer(
@@ -72,26 +89,19 @@ async def start_quiz(message: Message, repo: QuizRepository) -> None:
         message,
         repo,
         attempt.id,
-        #intro_text="Опрос начался. Выберите один вариант ответа для каждого вопроса.",
         user_id=message.from_user.id,
     )
 
 
-async def ensure_quiz_access(message: Message, repo: QuizRepository) -> bool:
-    if message.from_user is None:
-        return False
-
-    if await repo.is_user_allowed(message.from_user.id):
-        await repo.sync_allowed_user_profile(message.from_user)
-        return True
-
+async def send_access_notice(
+    message: Message, repo: QuizRepository, user_id: int, text: str
+) -> None:
     sent = await message.answer(
-        "Опрос доступен только участникам закрытого тестирования.",
+        escape_html_text(text),
         reply_markup=restart_keyboard(),
         protect_content=True,
     )
-    await remember_bot_message(repo, sent, message.from_user.id)
-    return False
+    await remember_bot_message(repo, sent, user_id)
 
 
 async def clear_chat_on_restart(message: Message, repo: QuizRepository) -> None:
@@ -132,7 +142,12 @@ async def help_command(message: Message, repo: QuizRepository) -> None:
 
 @router.callback_query(F.data.startswith("answer:"))
 async def process_answer(callback: CallbackQuery, repo: QuizRepository) -> None:
-    if callback.from_user is None or callback.message is None or callback.data is None:
+    if (
+        callback.message is None
+        or isinstance(callback.message, InaccessibleMessage)
+        or callback.message.chat.type != ChatType.PRIVATE
+        or callback.data is None
+    ):
         await callback.answer("Некорректный запрос", show_alert=True)
         return
 
@@ -144,25 +159,36 @@ async def process_answer(callback: CallbackQuery, repo: QuizRepository) -> None:
         await callback.answer("Некорректный ответ", show_alert=True)
         return
 
-    if not await repo.is_user_allowed(callback.from_user.id):
-        await callback.answer(
-            "Опрос доступен только участникам закрытого тестирования.",
-            show_alert=True,
-        )
+    policy = await repo.access_policy(callback.from_user.id)
+    denied = await denial_reason(callback.bot, repo, callback.from_user.id, policy)
+    if denied:
+        await callback.answer()
+        await send_access_notice(callback.message, repo, callback.from_user.id, denied)
         return
     await repo.sync_allowed_user_profile(callback.from_user)
 
-    attempt = await repo.get_or_create_active_attempt(callback.from_user)
+    try:
+        attempt = await repo.get_or_create_active_attempt(callback.from_user)
+    except QuizClosed as exc:
+        await callback.answer(str(exc), show_alert=True)
+        return
     if attempt is None:
-        await callback.answer("Упс... Как говорил Джейсон Стетхем: «В одну и ту же реку нельзя войти дважды, а этот квиз можно пройти лишь однажды»", show_alert=True)
+        await callback.answer(
+            "Упс... Как говорил Джейсон Стетхем: «В одну и ту же реку нельзя войти дважды, а этот квиз можно пройти лишь однажды»",
+            show_alert=True,
+        )
         return
 
-    saved = await repo.save_answer(
-        attempt_id=attempt.id,
-        user=callback.from_user,
-        question_id=question_id,
-        option_id=option_id,
-    )
+    try:
+        saved = await repo.save_answer(
+            attempt_id=attempt.id,
+            user=callback.from_user,
+            question_id=question_id,
+            option_id=option_id,
+        )
+    except QuizClosed as exc:
+        await callback.answer(str(exc), show_alert=True)
+        return
     if saved is None:
         await callback.answer("Ответ уже сохранён или вопрос устарел", show_alert=True)
         return
@@ -170,8 +196,7 @@ async def process_answer(callback: CallbackQuery, repo: QuizRepository) -> None:
     await callback.answer("Ответ сохранён")
     await remove_answered_question(callback.message, repo)
 
-    completed = await repo.complete_attempt_if_finished(attempt.id, callback.from_user)
-    if completed:
+    if saved.completed:
         sent = await callback.message.answer(
             "Ты ответил на все вопросы, молодчина! Подведём итоги совсем скоро. Следи за обновлениями в BetBoom Inside 😏",
             reply_markup=restart_keyboard(),
@@ -190,7 +215,6 @@ async def remove_answered_question(message: Message, repo: QuizRepository) -> No
     except TelegramBadRequest:
         with suppress(TelegramBadRequest):
             await message.edit_reply_markup(reply_markup=None)
-
 
 
 @router.message(F.text == RESTART_BUTTON_TEXT)
@@ -342,13 +366,18 @@ async def main() -> None:
         dispatcher.start_polling(bot, allowed_updates=dispatcher.resolve_used_update_types())
     )
     stop_task = asyncio.create_task(stop_event.wait())
-    done, pending = await asyncio.wait({polling_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
-    if stop_task in done:
-        polling_task.cancel()
-    for task in pending:
-        task.cancel()
-    await bot.session.close()
-    await pool.close()
+    draw_task = asyncio.create_task(run_automatic_draws(pool, bot))
+    tasks = {polling_task, stop_task, draw_task}
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await bot.session.close()
+        await pool.close()
 
 
 if __name__ == "__main__":

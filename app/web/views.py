@@ -25,6 +25,8 @@ from app.web.forms import (
     LoginForm,
     OptionSet,
     QuestionForm,
+    QuizScheduleForm,
+    TelegramAccessForm,
     parse_page,
 )
 from app.web.protection import (
@@ -316,7 +318,88 @@ def access(request):
     return render(
         request,
         "access.html",
-        {"title": "Доступ", "section": "access", **page_context(request, quiz.access_list)},
+        {
+            "title": "Доступ",
+            "section": "access",
+            "membership_enabled": quiz.membership_enabled(),
+            **page_context(request, quiz.access_list),
+        },
+    )
+
+
+@require_http_methods(READ_WRITE)
+def quiz_schedule(request):
+    current, status, result = quiz.quiz_schedule()
+    locked = bool(result) or (status == "ended" and current["automatic_draw"])
+    form = QuizScheduleForm(
+        request.POST if request.method == "POST" else None,
+        initial=current,
+        channels=quiz.publication_channels(current["publication_chat_id"]) if not locked else (),
+    )
+    if request.method == "POST":
+        if locked:
+            return HttpResponseForbidden("Настройки завершённого розыгрыша зафиксированы.")
+        if form.is_valid():
+            try:
+                saved = quiz.save_quiz_schedule(form.cleaned_data)
+            except (DatabaseError, quiz.QuizBusy):
+                audit("quiz_schedule_save_failed", request)
+                form.add_error(None, "Не удалось сохранить настройки. Попробуйте ещё раз.")
+            else:
+                if saved:
+                    audit("quiz_schedule_saved", request)
+                    messages.success(request, "Настройки квиза сохранены.")
+                    return redirect("quiz-schedule")
+                form.add_error(None, "Расписание или права бота изменились. Обновите страницу.")
+    return render(
+        request,
+        "quiz_schedule.html",
+        {
+            "title": "Расписание и розыгрыш",
+            "section": "schedule",
+            "form": form,
+            "status": status,
+            "current": current,
+            "result": result,
+            "locked": locked,
+            "time_zone": settings.TIME_ZONE,
+        },
+    )
+
+
+@require_http_methods(READ_WRITE)
+def telegram_access(request):
+    settings, chats = quiz.telegram_access_settings()
+    form = TelegramAccessForm(
+        request.POST if request.method == "POST" else None,
+        initial=settings,
+        chats=chats,
+        selected=settings["chat_id"],
+    )
+    if request.method == "POST" and form.is_valid():
+        try:
+            saved = quiz.save_telegram_access(form.cleaned_data)
+        except DatabaseError:
+            audit("telegram_access_save_failed", request)
+            form.add_error(None, "Не удалось сохранить настройки. Попробуйте ещё раз.")
+        else:
+            if saved:
+                audit("telegram_access_saved", request)
+                messages.success(request, "Настройки Telegram сохранены.")
+                return redirect("telegram-access")
+            form.add_error(
+                "chat_id", "Права бота изменились. Обновите страницу и проверьте канал или группу."
+            )
+    return render(
+        request,
+        "telegram_access.html",
+        {
+            "title": "Проверка в Telegram",
+            "section": "access",
+            "form": form,
+            "chats": chats,
+            "selected": settings["chat_id"],
+        },
     )
 
 
@@ -434,6 +517,11 @@ def access_remove(request, user_id):
 @require_http_methods(READ_WRITE)
 def access_clear(request):
     title, phrase, description = ACCESS_RESET["clear"]
+    success = "Квиз открыт для всех."
+    if quiz.membership_enabled():
+        title = "Очистить список по Telegram ID"
+        description = "Проверка членства в выбранном канале или группе продолжит действовать."
+        success = "Список очищен. Проверка членства активна."
     return confirm_action(
         request,
         scope="access_clear",
@@ -443,7 +531,7 @@ def access_clear(request):
         section="access",
         back="access",
         operation=quiz.clear_access,
-        success="Квиз открыт для всех.",
+        success=success,
     )
 
 

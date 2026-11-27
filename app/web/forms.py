@@ -6,6 +6,8 @@ from django import forms
 from django.conf import settings
 from django.core.exceptions import ValidationError
 
+from app.quiz_announcement import format_announcement, validate_announcement
+
 MAX_OPTIONS = 10
 MAX_IMPORT_QUESTIONS = 100
 
@@ -118,6 +120,117 @@ class AccessForm(forms.Form):
 
     def clean_username(self):
         return self.cleaned_data["username"].removeprefix("@")
+
+
+class QuizScheduleForm(forms.Form):
+    active = forms.BooleanField(label="Квиз активен", required=False)
+    starts_at = forms.DateTimeField(
+        label="Начало",
+        required=False,
+        widget=forms.DateTimeInput(format="%Y-%m-%dT%H:%M", attrs={"type": "datetime-local"}),
+    )
+    ends_at = forms.DateTimeField(
+        label="Окончание",
+        required=False,
+        widget=forms.DateTimeInput(format="%Y-%m-%dT%H:%M", attrs={"type": "datetime-local"}),
+    )
+    automatic_draw = forms.BooleanField(label="Автоматически выбрать победителей", required=False)
+    min_correct_percent = forms.IntegerField(
+        label="Минимум правильных ответов, %", min_value=0, max_value=100
+    )
+    winner_count = forms.IntegerField(label="Количество победителей", min_value=1, max_value=100)
+    announcement_template = forms.CharField(
+        label="Шаблон сообщения",
+        max_length=2000,
+        widget=forms.Textarea(attrs={"rows": 5}),
+        help_text="Вставьте {winners} для списка победителей. Также доступны {count}, {threshold} и {eligible_count}.",
+    )
+
+    publication_chat_id = forms.ChoiceField(
+        label="Канал для публикации итогов",
+        required=False,
+        help_text="Доступны каналы, где у бота есть право публиковать сообщения.",
+    )
+
+    def __init__(self, *args, channels=(), **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["publication_chat_id"].choices = [
+            ("", "Оставить итог в панели"),
+            *(
+                (
+                    str(chat_id),
+                    f"{title} ({chat_id})"
+                    if can_post
+                    else f"{title} ({chat_id}) — ожидает права публикации",
+                )
+                for chat_id, title, can_post in channels
+            ),
+        ]
+
+    def clean_announcement_template(self):
+        template = self.cleaned_data["announcement_template"]
+        try:
+            validate_announcement(template)
+        except ValueError as exc:
+            raise forms.ValidationError(
+                "Проверьте шаблон. Используйте {winners} и только перечисленные поля."
+            ) from exc
+        return template
+
+    def clean(self):
+        data = super().clean()
+        starts, ends = data.get("starts_at"), data.get("ends_at")
+        if (starts is None) != (ends is None):
+            raise forms.ValidationError("Укажите и начало, и окончание квиза.")
+        if starts and ends and starts >= ends:
+            raise forms.ValidationError("Окончание должно быть позже начала.")
+        if data.get("automatic_draw") and ends is None:
+            raise forms.ValidationError(
+                "Для автоматического розыгрыша укажите время начала и окончания."
+            )
+        template = data.get("announcement_template")
+        count = data.get("winner_count")
+        if template and count:
+            sample = format_announcement(template, [{"username": "x" * 32}] * count, 100, 2**63 - 1)
+            if len(sample.encode("utf-16-le")) // 2 > 4096:
+                self.add_error(
+                    "announcement_template", "Сократите шаблон для выбранного числа победителей."
+                )
+        return data
+
+
+class TelegramAccessForm(forms.Form):
+    chat_id = forms.ChoiceField(label="Канал или группа для проверки", required=False)
+    denied_message = forms.CharField(
+        label="Сообщение при отказе",
+        required=False,
+        max_length=1000,
+        widget=forms.Textarea(attrs={"rows": 3}),
+        help_text="Если оставить пустым, бот отправит стандартное сообщение. Используйте обычный текст.",
+    )
+    welcome_message = forms.CharField(
+        label="Приветствие после /start",
+        required=False,
+        max_length=1000,
+        widget=forms.Textarea(attrs={"rows": 3}),
+        help_text="Отправляется перед вопросом. Если оставить пустым, квиз начнётся как раньше.",
+    )
+
+    def __init__(self, *args, chats, selected, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["chat_id"].choices = [
+            ("", "Без проверки по Telegram"),
+            *(
+                (
+                    str(chat_id),
+                    f"{title} ({chat_id})"
+                    if status == "administrator"
+                    else f"{title} ({chat_id}) — проверка недоступна",
+                )
+                for chat_id, title, _, status in chats
+                if status == "administrator" or chat_id == selected
+            ),
+        ]
 
 
 class ConfirmationForm(forms.Form):

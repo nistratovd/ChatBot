@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block content %}
+<a class="back" href="{% url 'access' %}">← К списку доступа</a>
+<div class="heading"><div><h1>Проверка в Telegram</h1><p>Выберите канал или группу, участники которых могут пройти квиз.</p></div></div>
+<form class="card editor" method="post">
+  {% csrf_token %}
+  {% include "fields.html" %}
+  <div class="actions"><button class="button primary" type="submit">Сохранить настройки</button></div>
+</form>
+<section class="card table-card telegram-chats" aria-labelledby="telegram-chats-title">
+  <div class="card-heading"><div><h2 id="telegram-chats-title">Каналы и группы бота</h2><p>Добавьте бота как администратора, чтобы чат стал доступен для выбора.</p></div></div>
+  {% if chats %}
+  <div class="table-overflow" tabindex="0" role="region" aria-label="Каналы и группы бота">
+    <table>
+      <thead><tr><th scope="col">Чат</th><th scope="col">Тип</th><th scope="col">Права бота</th></tr></thead>
+      <tbody>
+        {% for id, title, type, status in chats %}
+        <tr>
+          <th scope="row">{{ title }} <small>{{ id }}</small>{% if id == selected %} <span class="pill protected">Выбран</span>{% endif %}</th>
+          <td>{% if type == "channel" %}Канал{% else %}Группа{% endif %}</td>
+          <td>{% if status == "administrator" %}<span class="pill positive">Администратор</span>{% elif status == "member" %}<span class="pill">Участник</span>{% else %}<span class="pill">Бот удалён</span>{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <div class="empty"><h3>Чатов пока нет</h3><p>Список заполняется по событиям Telegram. Для ранее добавленного чата измените права бота и обновите страницу.</p></div>
+  {% endif %}
+</section>
+{% endblock %}

@@ -6,6 +6,7 @@ import asyncpg
 from pydantic import ValidationError
 
 from app.database import create_pool
+from app.quiz_run import PublicationInProgress
 from app.repository import QuizRepository, apply_schema, reset_database
 from app.security import mask_sensitive_text
 
@@ -27,7 +28,10 @@ async def main() -> None:
     try:
         await apply_schema(pool)
         if args.command == "reset-db":
-            await reset_database(pool, include_questions=args.with_questions)
+            try:
+                await reset_database(pool, include_questions=args.with_questions)
+            except PublicationInProgress:
+                raise SystemExit("Идёт публикация итогов. Повторите очистку позже.") from None
             print_reset_result(include_questions=args.with_questions)
         elif args.command == "allow-users":
             await handle_allow_users(args, QuizRepository(pool))
@@ -90,7 +94,9 @@ def parse_args() -> argparse.Namespace:
     remove_parser = allow_subparsers.add_parser("remove", help="удалить пользователя из списка")
     remove_parser.add_argument("telegram_user_id", type=int, help="Telegram user ID пользователя")
 
-    clear_parser = allow_subparsers.add_parser("clear", help="очистить список и снова открыть опрос для всех")
+    clear_parser = allow_subparsers.add_parser(
+        "clear", help="очистить список и снова открыть опрос для всех"
+    )
     clear_parser.add_argument(
         "--yes",
         action="store_true",
@@ -115,9 +121,7 @@ async def handle_allow_users(args: argparse.Namespace, repo: QuizRepository) -> 
             return
         for user in users:
             username = f"@{user.username}" if user.username else "-"
-            full_name = " ".join(
-                part for part in (user.first_name, user.last_name) if part
-            ) or "-"
+            full_name = " ".join(part for part in (user.first_name, user.last_name) if part) or "-"
             note = user.note or "-"
             print(f"{user.telegram_user_id}\t{username}\t{full_name}\t{note}")
         return
@@ -165,7 +169,9 @@ def print_reset_result(*, include_questions: bool) -> None:
 
 async def connect_to_database(database_url: str | None) -> asyncpg.Pool:
     try:
-        return await create_pool(database_url=database_url, application_name="telegram_quiz_maintenance")
+        return await create_pool(
+            database_url=database_url, application_name="telegram_quiz_maintenance"
+        )
     except (OSError, asyncpg.PostgresError, ValidationError) as exc:
         raise SystemExit(build_connection_error(exc)) from exc
 

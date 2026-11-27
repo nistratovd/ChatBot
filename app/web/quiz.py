@@ -9,7 +9,7 @@ PAGE_SIZE = 25
 REPORTS = {
     "attempts": ("Попытки", ("ID Telegram", "Статус", "Ответы", "Правильные", "Начало")),
     "answers": ("Ответы", ("ID Telegram", "Вопрос", "Ответ", "Верно", "Дата")),
-    "winners": ("Победители", ("ID Telegram", "Дата завершения")),
+    "winners": ("Без ошибок", ("ID Telegram", "Дата завершения")),
 }
 REPORT_QUERIES = {
     "attempts": """
@@ -64,10 +64,11 @@ def dashboard():
             SELECT (SELECT count(*) FROM questions WHERE is_active),
                    count(*), count(completed_at),
                    (SELECT count(*) FROM successful_users),
-                   (SELECT count(*) FROM quiz_allowed_users)
+                   (SELECT count(*) FROM quiz_allowed_users),
+                   (SELECT chat_id IS NOT NULL FROM quiz_access_settings WHERE singleton)
             FROM quiz_attempts
         """)
-        questions, attempts, finished, winners, access_count = db.fetchone()
+        questions, attempts, finished, winners, access_count, membership_enabled = db.fetchone()
         db.execute(REPORT_QUERIES["attempts"] + " LIMIT 5")
         latest = db.fetchall()
     return {
@@ -76,6 +77,7 @@ def dashboard():
         "finished_count": finished,
         "winner_count": winners,
         "access_count": access_count,
+        "membership_enabled": membership_enabled,
         "latest": latest,
         "percent_done": round(100 * finished / attempts) if attempts else 0,
     }
@@ -215,6 +217,140 @@ def delete_question(question_id):
         return bool(db.rowcount)
 
 
+SCHEDULE_FIELDS = (
+    "active",
+    "starts_at",
+    "ends_at",
+    "automatic_draw",
+    "min_correct_percent",
+    "winner_count",
+    "announcement_template",
+    "publication_chat_id",
+)
+
+
+def quiz_schedule():
+    with cursor() as db:
+        db.execute("""
+            SELECT active, starts_at, ends_at, automatic_draw, min_correct_percent,
+                   winner_count, announcement_template, publication_chat_id, CASE
+                    WHEN NOT active THEN 'paused'
+                    WHEN starts_at > clock_timestamp() THEN 'waiting'
+                    WHEN ends_at <= clock_timestamp() THEN 'ended'
+                    ELSE 'open'
+                   END
+            FROM quiz_run_settings WHERE singleton
+        """)
+        *fields, status = db.fetchone()
+        db.execute("""
+            SELECT r.eligible_count, jsonb_array_length(r.winners), r.announcement, r.min_correct_percent,
+                   r.requested_count, r.publication_state, r.telegram_message_id, c.title, c.can_post_messages,
+                   ARRAY(SELECT (w.value->>'telegram_user_id')::bigint
+                         FROM jsonb_array_elements(r.winners) AS w(value)
+                         WHERE COALESCE(w.value->>'username', '') !~ '^[A-Za-z0-9_]{1,32}$')
+            FROM quiz_draw_result r LEFT JOIN quiz_telegram_chats c ON c.chat_id=r.publication_chat_id
+        """)
+        row = db.fetchone()
+    result_fields = (
+        "eligible",
+        "count",
+        "announcement",
+        "threshold",
+        "requested",
+        "publication_state",
+        "message_id",
+        "channel_title",
+        "can_post",
+        "unnamed_ids",
+    )
+    result = dict(zip(result_fields, row, strict=True)) if row else None
+    return dict(zip(SCHEDULE_FIELDS, fields, strict=True)), status, result
+
+
+def publication_channels(selected):
+    with cursor() as db:
+        db.execute(
+            """
+            SELECT chat_id, title, can_post_messages FROM quiz_telegram_chats
+            WHERE chat_type='channel' AND (can_post_messages OR chat_id=%s)
+            ORDER BY title, chat_id
+        """,
+            (selected,),
+        )
+        return db.fetchall()
+
+
+def save_quiz_schedule(fields):
+    channel = int(fields["publication_chat_id"]) if fields["publication_chat_id"] else None
+    fields = {**fields, "publication_chat_id": channel}
+    with cursor(lock_quiz=True) as db:
+        db.execute(
+            """
+            UPDATE quiz_run_settings
+            SET active=%s, starts_at=%s, ends_at=%s, automatic_draw=%s, min_correct_percent=%s,
+                winner_count=%s, announcement_template=%s, publication_chat_id=%s
+            WHERE singleton
+              AND NOT COALESCE(active AND automatic_draw AND ends_at <= clock_timestamp(), FALSE)
+              AND NOT EXISTS (SELECT 1 FROM quiz_draw_result)
+              AND (%s::bigint IS NULL OR publication_chat_id=%s OR EXISTS (
+                  SELECT 1 FROM quiz_telegram_chats WHERE chat_id=%s AND can_post_messages
+              ))
+        """,
+            tuple(fields[name] for name in SCHEDULE_FIELDS) + (channel, channel, channel),
+        )
+        return db.rowcount == 1
+
+
+def telegram_access_settings():
+    with cursor() as db:
+        db.execute("""
+            SELECT chat_id, denied_message, welcome_message
+            FROM quiz_access_settings WHERE singleton
+        """)
+        chat_id, denied, welcome = db.fetchone()
+        db.execute(
+            """
+            SELECT chat_id, title, chat_type, bot_status FROM quiz_telegram_chats
+            WHERE bot_status <> 'removed' OR chat_id = %s
+            ORDER BY (chat_id = %s) DESC NULLS LAST, title, chat_id
+        """,
+            (chat_id, chat_id),
+        )
+        return {
+            "chat_id": chat_id,
+            "denied_message": denied,
+            "welcome_message": welcome,
+        }, db.fetchall()
+
+
+def membership_enabled():
+    with cursor() as db:
+        db.execute("SELECT chat_id IS NOT NULL FROM quiz_access_settings WHERE singleton")
+        return db.fetchone()[0]
+
+
+def save_telegram_access(fields):
+    selected = int(fields["chat_id"]) if fields["chat_id"] else None
+    with cursor() as db:
+        db.execute(
+            """
+            UPDATE quiz_access_settings SET chat_id=%s, denied_message=%s, welcome_message=%s
+            WHERE singleton AND (%s::bigint IS NULL OR chat_id=%s OR EXISTS (
+                SELECT 1 FROM quiz_telegram_chats WHERE chat_id=%s AND bot_status='administrator'
+            ))
+        """,
+            (
+                selected,
+                fields["denied_message"],
+                fields["welcome_message"],
+                selected,
+                selected,
+                selected,
+            ),
+        )
+        return db.rowcount == 1
+
+
 def access_list(page):
     with cursor() as db:
         db.execute(
@@ -283,9 +419,16 @@ def clear_access():
 
 def reset_results(*, with_questions):
     with cursor(lock_quiz=True) as db:
+        db.execute(
+            "SELECT EXISTS (SELECT 1 FROM quiz_draw_result WHERE publication_state='sending')"
+        )
+        if db.fetchone()[0]:
+            raise QuizBusy
         db.execute("DELETE FROM bot_chat_messages")
         db.execute("DELETE FROM successful_users")
         db.execute("DELETE FROM user_answers")
         db.execute("DELETE FROM quiz_attempts")
+        db.execute("DELETE FROM quiz_draw_result")
+        db.execute("UPDATE quiz_run_settings SET active=FALSE WHERE ends_at IS NOT NULL")
         if with_questions:
             db.execute("DELETE FROM questions")

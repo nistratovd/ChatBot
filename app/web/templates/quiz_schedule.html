@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="heading">
+  <div><h1>Расписание и розыгрыш</h1><p>Часовой пояс панели — {{ time_zone }}.</p></div>
+  <span class="pill {% if status == 'open' %}positive{% endif %}">
+    {% if status == "open" %}Квиз открыт{% elif status == "waiting" %}Ожидает начала{% elif status == "ended" %}Квиз завершён{% else %}Квиз приостановлен{% endif %}
+  </span>
+</div>
+{% if locked %}<p class="back">Период: {{ current.starts_at|date:"d.m.Y H:i" }} — {{ current.ends_at|date:"d.m.Y H:i" }}</p>{% endif %}
+{% if result %}
+  <section class="card editor" aria-labelledby="result-title">
+    <h2 id="result-title">Итог розыгрыша</h2>
+    <p>Подходящих участников: {{ result.eligible }}. Выбрано: {{ result.count }} из {{ result.requested }}.<br>Порог правильных ответов: {{ result.threshold }}%.</p>
+    {% if result.channel_title %}
+      <p>Канал: {{ result.channel_title }}.</p>
+      {% if result.publication_state == "published" %}
+        <p class="pill positive">Опубликовано · сообщение {{ result.message_id }}</p>
+      {% elif result.publication_state == "failed" %}
+        <p>Telegram отклонил публикацию. Проверьте права бота и опубликуйте итог вручную.</p>
+      {% elif result.publication_state == "uncertain" %}
+        <p>Telegram не подтвердил публикацию. Проверьте канал перед отправкой вручную.</p>
+      {% elif result.publication_state == "sending" %}
+        <p>Бот отправляет сообщение.</p>
+      {% elif not result.can_post %}
+        <p>Ожидается право публикации в канале.</p>
+      {% else %}
+        <p>Сообщение ожидает публикации.</p>
+      {% endif %}
+    {% else %}
+      <p>Итог сохранён для публикации вручную.</p>
+    {% endif %}
+    <div class="field"><label for="announcement">Сообщение для публикации</label>
+      <textarea id="announcement" rows="8" readonly>{{ result.announcement }}</textarea></div>
+    {% if result.unnamed_ids %}
+      <p>Telegram ID победителей без публичного ника (видны в панели): {{ result.unnamed_ids|join:", " }}.</p>
+    {% endif %}
+    <p>Сохраните сообщение перед очисткой результатов для нового квиза.</p>
+  </section>
+{% elif locked %}
+  <section class="card editor"><h2>Ожидается розыгрыш</h2><p>Бот подготовит сообщение после закрытия квиза.</p></section>
+{% else %}
+  <form class="card editor" method="post">
+    {% csrf_token %}
+    <p>При пустых датах активный квиз открыт постоянно. Для розыгрыша нужны обе даты.</p>
+    {% include "fields.html" %}
+    <div class="actions"><button type="submit" class="button primary">Сохранить настройки</button></div>
+  </form>
+{% endif %}
+{% endblock %}

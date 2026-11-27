@@ -18,7 +18,8 @@ class WebTestCase(TransactionTestCase):
     def setUpClass(cls):
         super().setUpClass()
         with connections["quiz"].cursor() as db:
-            db.execute(Path("app/sql/001_init.sql").read_text(encoding="utf-8"))
+            for path in sorted(Path("app/sql").glob("*.sql")):
+                db.execute(path.read_text(encoding="utf-8"))
 
     def setUp(self):
         with connections["quiz"].cursor() as db:
@@ -26,6 +27,13 @@ class WebTestCase(TransactionTestCase):
                 TRUNCATE quiz_allowed_users, bot_chat_messages, successful_users, user_answers,
                          quiz_attempts, answer_options, questions RESTART IDENTITY
             """)
+            db.execute(
+                "UPDATE quiz_access_settings SET chat_id=NULL, denied_message='', welcome_message=''"
+            )
+            db.execute("DELETE FROM quiz_draw_result")
+            db.execute("DELETE FROM quiz_run_settings")
+            db.execute("DELETE FROM quiz_telegram_chats")
+            db.execute("INSERT INTO quiz_run_settings DEFAULT VALUES")
         RequestWindow.objects.all().delete()
         self.client = Client(enforce_csrf_checks=True)
         self.admin = get_user_model().objects.create_user(

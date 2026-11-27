@@ -1,14 +1,14 @@
 {% extends "base.html" %}
 {% block content %}
-<div class="heading"><div><h1>Доступ</h1><p>Участники закрытого тестирования по Telegram ID.</p></div><a href="{% url 'access-new' %}" class="button primary">＋ Добавить участника</a></div>
+<div class="heading"><div><h1>Доступ</h1><p>Участники закрытого тестирования по Telegram ID.</p></div><div class="actions"><a href="{% url 'telegram-access' %}" class="button">Проверка в Telegram</a><a href="{% url 'access-new' %}" class="button primary">＋ Добавить участника</a></div></div>
 <section class="card table-card" aria-label="Список доступа">
-  {% if rows or previous %}<div class="card-heading"><div><h2>Список участников</h2><p>Пока список заполнен, начать опрос могут только его участники.</p></div><a class="button" href="{% url 'access-clear' %}">Открыть доступ всем</a></div>{% endif %}
+  {% if rows or previous %}<div class="card-heading"><div><h2>Список участников</h2><p>Пока список заполнен, начать опрос могут только его участники.</p></div><a class="button" href="{% url 'access-clear' %}">{% if membership_enabled %}Очистить список{% else %}Открыть доступ всем{% endif %}</a></div>{% endif %}
   {% if rows %}<div class="table-overflow" tabindex="0" role="region" aria-label="Список участников">
   <table><thead><tr><th scope="col">ID Telegram</th><th scope="col">Пользователь</th><th scope="col">Имя</th><th scope="col">Заметка</th><th scope="col">Действие</th></tr></thead><tbody>
   {% for id, username, first, last, note in rows %}<tr><th scope="row">{{ id }}</th><td>{% if username %}@{{ username }}{% else %}—{% endif %}</td><td>{{ first|default_if_none:"" }} {{ last|default_if_none:"" }}</td><td>{{ note|default_if_none:"—" }}</td><td><a class="text-link" href="{% url 'access-edit' id %}" aria-label="Редактировать участника {{ id }}">Изменить →</a></td></tr>{% endfor %}
   </tbody></table></div>
   {% elif previous %}<div class="empty"><h2>На этой странице нет участников</h2></div>
-  {% else %}<div class="empty"><span class="tile-icon" aria-hidden="true">◈</span><h2>Доступ открыт для всех</h2><p>Добавьте первого участника, чтобы закрыть квиз для остальных.</p></div>{% endif %}
+  {% elif membership_enabled %}<div class="empty"><h2>Проверка членства активна</h2><p>Список дополнительных ограничений по Telegram ID пуст.</p></div>{% else %}<div class="empty"><span class="tile-icon" aria-hidden="true">◈</span><h2>Доступ открыт для всех</h2><p>Добавьте первого участника, чтобы закрыть квиз для остальных.</p></div>{% endif %}
   {% include "pagination.html" %}
 </section>
 {% endblock %}

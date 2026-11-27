@@ -158,13 +158,25 @@ def check_quiz_schema(connection):
 def provision_quiz(connection, database, runtime):
     database_grant(connection, database, runtime["user"])
     connection.execute("SET LOCAL search_path TO pg_catalog, public")
+    (schema_owner,) = connection.execute(
+        "SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid='public.questions'::regclass",
+    ).fetchone()
+    connection.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(schema_owner)))
+    for filename in (
+        "002_telegram_access.sql",
+        "003_quiz_schedule.sql",
+        "004_draw_publication.sql",
+    ):
+        migration = ROOT / "app/sql" / filename
+        connection.execute(migration.read_text(encoding="utf-8"))
+    connection.execute("RESET ROLE")
     apply_grants(connection, "grant_quiz.sql", runtime["user"])
     if os.environ.get("WEB_ALLOW_RESET") == "1":
         apply_grants(connection, "grant_reset.sql", runtime["user"])
     else:
         connection.execute(
             sql.SQL(
-                "REVOKE DELETE ON quiz_attempts, user_answers, successful_users, bot_chat_messages FROM {}",
+                "REVOKE DELETE ON quiz_attempts, user_answers, successful_users, bot_chat_messages, quiz_draw_result FROM {}",
             ).format(sql.Identifier(runtime["user"])),
         )
 
@@ -228,7 +240,17 @@ def migrate(owner, admin):
 def verify_runtime(auth, quiz):
     checks = [
         (auth, ("public.auth_user", "public.django_session")),
-        (quiz, ("public.questions", "public.quiz_allowed_users")),
+        (
+            quiz,
+            (
+                "public.questions",
+                "public.quiz_allowed_users",
+                "public.quiz_access_settings",
+                "public.quiz_telegram_chats",
+                "public.quiz_run_settings",
+                "public.quiz_draw_result",
+            ),
+        ),
     ]
     for dsn, tables in checks:
         with connect(dsn) as connection:
