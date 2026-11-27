@@ -16,39 +16,296 @@
 - асинхронная обработка Telegram-событий и пул соединений PostgreSQL для высокой нагрузки;
 - контейнер запускается без root, с `read_only`, `cap_drop` и `no-new-privileges`.
 
-## Быстрый запуск
+## Развёртывание на сервере
 
-1. Создайте бота у [@BotFather](https://t.me/BotFather) и получите токен.
-2. Скопируйте переменные окружения:
+Ниже команды для **Ubuntu 24.04 LTS**. Выполняйте их в Bash на сервере под обычным пользователем с доступом к `sudo`. В примере бот и PostgreSQL работают через Docker Compose, веб-панель — как служба systemd, а Caddy получает и продлевает сертификат Let’s Encrypt. Каталог проекта — `/opt/ChatBot`. Значения `quiz.example.org` и `admin@example.org` замените на свои.
 
-   ```bash
-   cp .env.example .env
-   ```
+### Какие шаги можно пропустить
 
-3. Укажите `BOT_TOKEN` и, при необходимости, измените пароль PostgreSQL:
+| Компонент | Когда можно пропустить | Что будет доступно |
+| --- | --- | --- |
+| Веб-панель и её база `quiz_auth` | Квиз уже настроен, а серверу нужно только принимать ответы. | Выполните шаги 1–2 и пропустите шаги 3–7. Для новой базы нужна панель, чтобы загрузить вопросы. |
+| Caddy и Let’s Encrypt | Панель отключена, есть действующий локальный HTTPS-прокси или готовый TLS-сертификат. | При установленной панели настройте один из вариантов HTTPS в шаге 5. |
+| Автоматический розыгрыш | Квиз проводится без розыгрыша или итоги подводятся вручную. | Пользователи могут проходить квиз. Ручное завершение с расчётом итогов доступно в панели. |
+| Проверка членства в Telegram | Квиз открыт всем или достаточно списка допуска по Telegram ID. | Бота можно использовать без канала или группы для проверки доступа. |
+| Канал публикации итогов | Публикация и последующая очистка раунда пока не нужны. | Итог можно сохранить в панели и отправить позже. Архивирование и очистка становятся доступны после подтверждённой публикации. |
+| Архивирование и очистка | Результаты остаются в рабочей базе. | Оставьте `WEB_ALLOW_RESET=0`. Для нового раунда с очисткой включите опцию и выполните условия публикации. |
+| Таймер очистки веб-сессий | Панель не установлена или `clear_web_expired` уже запускается по расписанию. | При установленной панели используйте таймер или имеющееся расписание для очистки истёкших сессий и счётчиков. |
 
-   ```env
-   BOT_TOKEN=123456:your_real_token
-   POSTGRES_PASSWORD=long-random-password
-   DATABASE_URL=postgresql://quiz:long-random-password@127.0.0.1:5432/quiz_bot
-   ```
-
-4. Запустите среду:
-
-   ```bash
-   docker compose up -d --build
-   ```
-
-5. [Установите веб-панель](#автоматическая-установка-и-запуск-по-https) и загрузите `app/data/questions.example.json` через **Вопросы → Импорт JSON**.
-
-6. Откройте бота в Telegram и отправьте `/start`.
-
-Подключение бота к PostgreSQL в стандартном Compose идёт через loopback. Для установки пакетов за корпоративным прокси передайте доверенный CA сборке через BuildKit:
+### 1. Подготовьте сервер и скачайте проект
 
 ```bash
-QUIZBOT_BUILD_CA=/путь/к/доверенному-ca.pem \
-  docker compose -f docker-compose.yml -f compose.build-ca.yaml up -d --build
+sudo apt update
+sudo apt install -y git curl ca-certificates openssl python3 python3-venv docker.io docker-compose-v2
+sudo systemctl enable --now docker
+git --version
+python3 --version
+sudo docker compose version
 ```
+
+Ожидайте версии Git, Python **3.12** или новее и Docker Compose **v2**. На сервере с уже работающим Docker и Compose пропустите их установку и проверьте версии. Для варианта с Caddy также подготовьте публичный DNS и доступ к TCP-портам **80** и **443**. PostgreSQL в стандартной конфигурации доступен с сервера через `127.0.0.1:5432`.
+
+```bash
+sudo install -d -m 0750 -o "$(id -un)" -g "$(id -gn)" /opt/ChatBot
+git clone --branch main https://github.com/nistratovd/ChatBot.git /opt/ChatBot
+cd /opt/ChatBot
+git status --short --branch
+```
+
+Ожидайте строку `## main...origin/main` и отсутствие изменённых файлов. Если проект уже установлен, перейдите к [обновлению](#обновление-установленного-проекта).
+
+### 2. Настройте токен и запустите Telegram-бота
+
+Получите токен у [@BotFather](https://t.me/BotFather). Следующая команда запросит его без отображения, создаст отдельный пароль PostgreSQL и сохранит переменные в закрытом `.env`.
+
+```bash
+cd /opt/ChatBot
+(
+  set -eC
+  umask 077
+  read -rsp 'Введите BOT_TOKEN: ' bot_token
+  printf '\n'
+  [[ "$bot_token" =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]] || { echo 'Проверьте формат BOT_TOKEN.' >&2; exit 1; }
+  db_password=$(openssl rand -hex 32)
+  printf 'BOT_TOKEN=%s\nPOSTGRES_PASSWORD=%s\nDATABASE_URL=postgresql://quiz:%s@127.0.0.1:5432/quiz_bot\n' \
+    "$bot_token" "$db_password" "$db_password" > .env
+)
+stat -c '%a %n' .env
+```
+
+Ожидайте `600 .env`. Если файл уже существует, Bash откажется его перезаписывать. Для существующего тома PostgreSQL оставьте действующий пароль базы. Изменение `.env` само по себе не меняет пароль PostgreSQL.
+
+```bash
+sudo docker compose up -d --build --wait
+sudo docker compose ps
+sudo docker compose exec -T postgres pg_isready -U quiz -d quiz_bot
+sudo docker compose logs --tail=30 bot
+```
+
+Ожидайте `Up (healthy)` у PostgreSQL, `Up` у бота и `accepting connections` от `pg_isready`. В журнале бота после подключения к Telegram появятся `Run polling` и `Start polling for bot`. Напишите `/start` в личном чате с ботом. На пустой базе бот ответит `Нет активного квиза`. После загрузки вопросов повторите `/start`.
+
+Если сборка за корпоративным прокси требует доверенный CA, замените команду запуска на эту, указав путь к CA на сервере:
+
+```bash
+sudo env QUIZBOT_BUILD_CA=/path/to/trusted-ca.pem \
+  docker compose -f docker-compose.yml -f compose.build-ca.yaml up -d --build --wait
+```
+
+### 3. Подготовьте настройки веб-панели
+
+Установка сама создаёт отдельную базу `quiz_auth` и три роли. `quiz_auth_owner` выполняет миграции авторизации, `quiz_auth_web` обслуживает вход и сессии, `quiz_web` работает с существующей базой `quiz_bot`. Роль `quiz` используется для подготовки баз и прав. Для уже существующих ролей укажите действующие пароли в файлах конфигурации.
+
+При первой установке выполните команды из каталога проекта. Будут созданы два файла с правами `0600`. Подставьте свой домен вместо `quiz.example.org`.
+
+```bash
+cd /opt/ChatBot
+install -d -m 0700 "$HOME/.config/quizbot"
+(
+  set -eC
+  umask 077
+  config="$HOME/.config/quizbot"
+  test ! -e "$config/web-setup.env"
+  test ! -e "$config/web-runtime.env"
+  db_password=$(sed -n 's/^POSTGRES_PASSWORD=//p' .env)
+  test -n "$db_password"
+  owner_password=$(openssl rand -hex 32)
+  auth_password=$(openssl rand -hex 32)
+  quiz_password=$(openssl rand -hex 32)
+  secret_key=$(openssl rand -hex 32)
+  cat > "$config/web-setup.env" <<ENV
+WEB_BOOTSTRAP_DSN='host=127.0.0.1 port=5432 dbname=postgres user=quiz password=$db_password'
+WEB_AUTH_OWNER_DSN='host=127.0.0.1 port=5432 dbname=quiz_auth user=quiz_auth_owner password=$owner_password'
+ENV
+  cat > "$config/web-runtime.env" <<ENV
+WEB_AUTH_DSN='host=127.0.0.1 port=5432 dbname=quiz_auth user=quiz_auth_web password=$auth_password'
+WEB_QUIZ_DSN='host=127.0.0.1 port=5432 dbname=quiz_bot user=quiz_web password=$quiz_password'
+WEB_SECRET_KEY='$secret_key'
+WEB_ALLOWED_HOSTS='quiz.example.org'
+WEB_BIND='127.0.0.1:8443'
+WEB_ALLOW_RESET=0
+ENV
+)
+stat -c '%a %n' "$HOME/.config/quizbot/"*.env
+```
+
+Ожидайте по строке с правами `600` для `web-setup.env` и `web-runtime.env`. Рабочий файл не содержит токена Telegram или установочных DSN. Для архивации и очистки установите в нём `WEB_ALLOW_RESET=1` **до** запуска следующего шага.
+
+При удалённом PostgreSQL используйте действующий адрес базы, `sslmode=verify-full` и `sslrootcert=/путь/к/db-ca.pem`. Если база квиза находится на другом экземпляре PostgreSQL, в установочном файле дополнительно задайте `WEB_QUIZ_BOOTSTRAP_DSN` для её сервера. Для локального Compose используйте показанные DSN.
+
+### 4. Выполните миграции и зарегистрируйте администратора
+
+```bash
+cd /opt/ChatBot
+(
+  set -e
+  set -a
+  source "$HOME/.config/quizbot/web-runtime.env"
+  source "$HOME/.config/quizbot/web-setup.env"
+  set +a
+  ./scripts/web-https.sh setup
+
+  WEB_AUTH_DSN="$WEB_AUTH_OWNER_DSN" .venv-web/bin/python manage.py \
+    enroll_web_admin operator --create --output "$HOME/.config/quizbot/operator-otp.txt"
+)
+```
+
+После установки пакетов ожидайте:
+
+```text
+Проверяю базы PostgreSQL и готовлю роли.
+Миграции и выдача прав завершены.
+Рабочие подключения проверены.
+```
+
+Команда регистрации запросит пароль и повтор пароля, затем выведет `Enrollment file created. Import it privately and remove it after setup.` Перенесите данные из `operator-otp.txt` в приложение-аутентификатор по защищённому каналу. После первого успешного входа удалите файл в шаге 6.
+
+При повторной установке выполните только `setup`, если учётная запись уже создана. Для автоматического создания первой учётной записи вместо интерактивной команды можно задать все три переменные `WEB_ADMIN_USERNAME`, `WEB_ADMIN_PASSWORD_FILE` и `WEB_OTP_OUTPUT` по [шаблону](.env.web.example). Файл пароля должен принадлежать пользователю установки и иметь права `0600`.
+
+### 5. Выберите HTTPS и запустите веб-панель
+
+**Автоматический сертификат Let’s Encrypt.** Если Caddy ещё не установлен, установите его из [официального репозитория Caddy](https://caddyserver.com/docs/install):
+
+```bash
+sudo apt install -y debian-keyring debian-archive-keyring apt-transport-https gnupg
+curl -fsSL https://dl.cloudsmith.io/public/caddy/stable/gpg.key |
+  sudo gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+curl -fsSL https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt |
+  sudo tee /etc/apt/sources.list.d/caddy-stable.list >/dev/null
+sudo chmod a+r /usr/share/keyrings/caddy-stable-archive-keyring.gpg /etc/apt/sources.list.d/caddy-stable.list
+sudo apt update
+sudo apt install -y caddy
+```
+
+Ожидайте установку пакета `caddy`. Проверьте, что DNS указывает на сервер, включая запись AAAA, если она настроена, а порты **80** и **443** свободны и доступны извне. Если пакет запустил стандартную службу `caddy` и она не обслуживает другие сайты, остановите её командой `sudo systemctl disable --now caddy`. В этом варианте Caddy будет запускаться вместе с панелью.
+
+```bash
+caddy version
+getent ahosts quiz.example.org
+sudo ss -ltn '( sport = :80 or sport = :443 )'
+```
+
+Ожидайте версию Caddy не ниже `2.10`, адрес сервера в выводе `getent` и только заголовки в выводе `ss` при свободных портах. Добавьте следующие строки **один раз** в рабочий файл, подставив тот же домен, что в `WEB_ALLOWED_HOSTS`, и свой email:
+
+```bash
+cat >> "$HOME/.config/quizbot/web-runtime.env" <<'ENV'
+WEB_ACME_DOMAIN='quiz.example.org'
+WEB_ACME_EMAIL='admin@example.org'
+WEB_ACME_DATA_DIR='/var/lib/quizbot-web'
+ENV
+```
+
+`WEB_BIND` оставьте `127.0.0.1:8443`. `StateDirectory` в unit-файле ниже создаёт постоянное хранилище сертификатов с правами `0700`. Служба должна работать, чтобы Caddy успевал продлевать сертификат.
+
+**Готовый HTTPS-прокси.** Пропустите создание настроек `WEB_ACME_*`. Добавьте `WEB_TRUST_PROXY=1` в рабочий файл, оставьте `WEB_BIND=127.0.0.1:8443` и задайте в `WEB_ALLOWED_HOSTS` домен панели. Прокси принимает HTTPS и передаёт запросы в `http://127.0.0.1:8443`. Примените [правила настройки прокси](#ручная-установка-и-параметры).
+
+**Готовые файлы сертификата.** Пропустите настройки `WEB_ACME_*` и `WEB_TRUST_PROXY`. В рабочем файле задайте `WEB_TLS_CERT=/путь/fullchain.pem`, `WEB_TLS_KEY=/путь/privkey.pem` и имя сертификата в `WEB_ALLOWED_HOSTS`. Файлы должны быть доступны пользователю службы. Для доступа с другого компьютера привяжите `WEB_BIND` к выделенному интерфейсу сервера, ограничьте входящие подключения к порту 8443 и открывайте `https://имя-домена:8443/login/`. Продление готового сертификата настраивается его владельцем.
+
+**Запуск службы для выбранного варианта.** Выполните под тем же пользователем, что запускал `setup`:
+
+```bash
+sudo install -d -m 0700 /etc/quizbot
+sudo install -m 0600 -o root -g root "$HOME/.config/quizbot/web-runtime.env" /etc/quizbot/web-runtime.env
+
+sudo tee /etc/systemd/system/quizbot-web.service >/dev/null <<EOF_UNIT
+[Unit]
+Description=QuizBot web panel and HTTPS
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=$(id -un)
+WorkingDirectory=/opt/ChatBot
+EnvironmentFile=/etc/quizbot/web-runtime.env
+StateDirectory=quizbot-web
+StateDirectoryMode=0700
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ExecStart=/opt/ChatBot/scripts/web-https.sh serve
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF_UNIT
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now quizbot-web.service
+sudo systemctl is-active quizbot-web.service
+sudo journalctl -u quizbot-web.service -n 30 --no-pager
+curl -fsS --retry 12 --retry-all-errors --retry-delay 5 --max-time 10 \
+  -o /dev/null -w 'HTTP %{http_code}\n' https://quiz.example.org/login/
+```
+
+Ожидайте `active`, в журнале — `Рабочие подключения проверены.`, от `curl` — `HTTP 200`. При запуске с Let’s Encrypt в журнале также появится `Caddy получает и продлевает сертификат Let’s Encrypt для …`. Первый выпуск сертификата может занять несколько минут. Для готового сертификата на порту 8443 добавьте `:8443` в адрес проверки.
+
+### 6. Проверьте вход и настройте квиз
+
+1. Откройте `https://quiz.example.org/login/` и войдите под `operator` с паролем и текущим кодом из приложения-аутентификатора. Ожидайте главную страницу панели.
+2. На новом сервере откройте **Вопросы → Импорт JSON** и загрузите свой файл с вопросами. Для проверки на отдельной тестовой базе можно взять `app/data/questions.example.json` из локальной копии проекта. После успешного импорта появится список вопросов. Для действующего квиза с вопросами этот шаг пропустите.
+3. В Telegram отправьте `/start`, когда все вопросы готовы. У участника с доступом появится первый вопрос с кнопками, а в панели — попытка. После начала попыток с вопросами редактор и импорт блокируются до завершения и очистки раунда.
+4. При необходимости настройте [проверку членства](#доступ-по-каналу-или-группе-telegram), [расписание и розыгрыш](#расписание-квиза-и-розыгрыш) и [архивирование и очистку](#архивирование-и-очистка-раунда).
+
+После успешного входа удалите одноразовый файл регистрации MFA. При успешном удалении команда ничего не выведет.
+
+```bash
+rm -- "$HOME/.config/quizbot/operator-otp.txt"
+```
+
+### 7. Включите ежечасную очистку истёкших веб-сессий
+
+Этот таймер удаляет истёкшие веб-сессии и счётчики ограничений. К результатам квиза применяется отдельная процедура в панели.
+
+```bash
+cd /opt/ChatBot
+sed "s/^User=quizbot$/User=$(id -un)/" deploy/quizbot-cleanup.service |
+  sudo tee /etc/systemd/system/quizbot-cleanup.service >/dev/null
+sudo install -m 0644 deploy/quizbot-cleanup.timer /etc/systemd/system/quizbot-cleanup.timer
+sudo systemctl daemon-reload
+sudo systemctl enable --now quizbot-cleanup.timer
+sudo systemctl start quizbot-cleanup.service
+sudo systemctl list-timers quizbot-cleanup.timer --no-pager
+```
+
+Ожидайте строку `quizbot-cleanup.timer` со временем следующего запуска. Одноразовая служба после успешной очистки может отображаться как `inactive (dead)`.
+
+### Обновление установленного проекта
+
+Перед обновлением подготовьте резервные копии базы квиза и базы авторизации, если панель установлена. Используйте сохранённые пароли и `WEB_SECRET_KEY`. Если обновление затрагивает активный раунд, выберите окно обслуживания.
+
+```bash
+cd /opt/ChatBot
+git pull --ff-only origin main
+sudo docker compose up -d --build --wait
+```
+
+Ожидайте `Already up to date.` или сообщение о перемотке ветки вперёд и запущенные контейнеры. Если установлена панель, выполните миграции и перезапустите её. Существующие пароли и привязка MFA сохранятся.
+
+```bash
+(
+  set -e
+  set -a
+  source "$HOME/.config/quizbot/web-runtime.env"
+  source "$HOME/.config/quizbot/web-setup.env"
+  set +a
+  ./scripts/web-https.sh setup
+) &&
+  sudo install -m 0600 -o root -g root "$HOME/.config/quizbot/web-runtime.env" /etc/quizbot/web-runtime.env &&
+  sudo systemctl restart quizbot-web.service
+sudo systemctl is-active quizbot-web.service
+```
+
+Ожидайте `Рабочие подключения проверены.` и `active`. Повторите HTTPS-проверку из шага 5.
+
+### Если команда завершилась ошибкой
+
+| Что видно | Что проверить |
+| --- | --- |
+| `Unauthorized` в журнале бота | Токен в `.env`. После замены запустите `sudo docker compose up -d bot`. |
+| `Conflict` или `terminated by other getUpdates request` | Один токен должен использоваться одним запущенным polling-процессом. Проверьте, не работает ли тот же бот на другом сервере. |
+| `Ошибка PostgreSQL` при `setup` | Доступность базы через `pg_isready`, пароли в обоих файлах панели и права установочной роли. `WEB_BOOTSTRAP_DSN` указывает на `postgres`, `WEB_QUIZ_DSN` — на существующую `quiz_bot`. |
+| HTTPS не открывается | Посмотрите `sudo journalctl -u quizbot-web.service -n 50 --no-pager`. Для Let’s Encrypt проверьте DNS, порты 80 и 443 и отсутствие другого процесса на этих портах. |
+| Кнопки очистки недоступны | Проверьте `WEB_ALLOW_RESET=1` в конфигурации службы, повторите `setup` с этим значением и перезапустите службу. На странице **Квиз** нужен статус **Опубликовано** и номер сообщения Telegram. |
 
 ## Shell-меню для консольных команд
 
@@ -68,7 +325,7 @@ QUIZBOT_BUILD_CA=/путь/к/доверенному-ca.pem \
 
 > Если пользователь нажал `/start` до загрузки вопросов, бот создаёт пустую незавершённую попытку.
 > После загрузки JSON такая попытка автоматически пересчитывается при следующем `/start`,
-> поэтому сообщение «Опрос пока не содержит активных вопросов» не должно оставаться для уже загруженного опроса.
+> поэтому после загрузки при следующем `/start` бот покажет первый вопрос.
 
 ## Редактирование вопросов
 
@@ -222,64 +479,6 @@ docker compose run --rm bot python -m app.report winners --format csv > winners.
 
 При обновлении запустите `./scripts/web-https.sh setup` для миграции и выдачи новых прав, затем перезапустите бота и панель. При ручной установке примените `psql --single-transaction -v ON_ERROR_STOP=1 -f app/sql/002_telegram_access.sql` к базе квиза от владельца её таблиц и повторите выдачу прав из `app/web/sql/grant_quiz.sql`. Установочная роль автоматического скрипта должна иметь возможность переключиться на владельца таблиц квиза. Существующая политика доступа сохраняется, пока администратор не выберет чат.
 
-### Автоматическая установка и запуск по HTTPS
-
-На сервере подготовьте Python 3.12 или новее, запущенный PostgreSQL 16 с действующей базой бота и один из вариантов HTTPS ниже. Заполните копию [шаблона серверных переменных](.env.web.example) вне репозитория с правами `0600`. Задайте новый `WEB_SECRET_KEY` и отдельные пароли для ролей. DSN можно записывать в формате `host=… dbname=… user=… password=…` или как URI PostgreSQL. Пароли с пробелами в первом формате заключайте в одинарные кавычки согласно синтаксису libpq.
-
-```bash
-source /защищённый/каталог/quizbot-web.env
-./scripts/web-https.sh deploy
-```
-
-Скрипт создаёт виртуальное окружение, ставит зависимости из хешированного списка, создаёт отдельно базу авторизации и роли, применяет миграции и выдаёт права. К базе квиза добавляются таблицы настроек доступа и чатов Telegram. Скрипт проверяет рабочие подключения и запускает Gunicorn в переднем плане. По умолчанию он слушает `127.0.0.1:8443`. Для удалённого PostgreSQL указывайте `sslmode=verify-full` и `sslrootcert` в DSN.
-
-- `WEB_BOOTSTRAP_DSN` нужен только для установки. Он должен открывать служебную БД того же сервера, где будет создана база авторизации, и позволять создавать базы и роли и назначать владельца новой базы. Для выдачи прав на существующие таблицы квиза учётной записи установки также нужно владеть этими объектами или иметь эквивалентные права. Если квиз находится на отдельном сервере, задайте `WEB_QUIZ_BOOTSTRAP_DSN`.
-- `WEB_AUTH_OWNER_DSN` указывает на создаваемую базу авторизации и её владельца. `WEB_AUTH_DSN` и `WEB_QUIZ_DSN` задают разные рабочие роли без прав создания баз и ролей. Пароли существующих ролей нужно указать действующие. Установка повторно применяет миграции и права, сохраняя данные и пароли.
-- Для автоматического создания первого администратора задайте `WEB_ADMIN_USERNAME`, `WEB_ADMIN_PASSWORD_FILE` и `WEB_OTP_OUTPUT`. Первый файл должен принадлежать пользователю установки и иметь права `0600`. Из второго файла перенесите данные TOTP в приложение-аутентификатор по защищённому каналу. После этого удалите оба файла, если они были подготовлены только для первой установки. Повторный запуск сохраняет существующую учётную запись и MFA.
-- Для готового сертификата используйте `WEB_TLS_CERT` и `WEB_TLS_KEY`. Разрешённый домен задаётся в `WEB_ALLOWED_HOSTS`. Если TLS завершается на уже настроенном локальном прокси, задайте `WEB_TRUST_PROXY=1`, оставьте loopback в `WEB_BIND` и уберите обе переменные с файлами TLS. Требования к HTTPS-прокси приведены ниже.
-- Для служебного запуска выполните `./scripts/web-https.sh setup` при развёртывании, затем запускайте `./scripts/web-https.sh serve` через менеджер служб. Храните установочные DSN отдельно. Постоянной службе передайте только рабочие DSN, `WEB_SECRET_KEY`, параметры HTTPS и остальные параметры панели. Сетевой доступ и план резервного копирования настраиваются на стороне сервера.
-
-#### Let’s Encrypt с автоматическим продлением
-
-Установите **Caddy 2.10 или новее** из [официального пакета Caddy](https://caddyserver.com/docs/install). Бинарник `caddy` должен быть доступен в `PATH` пользователя запуска. Направьте DNS-запись публичного домена на сервер и разрешите входящие TCP-подключения на **80 и 443** и исходящий HTTPS к API Let’s Encrypt. Если у домена есть AAAA-запись, IPv6 тоже должен вести к серверу. Эти порты должен занимать Caddy, который запускает скрипт. Для сервера с действующим внешним прокси используйте параметры этого прокси.
-
-В серверном файле включите:
-
-```bash
-export WEB_ACME_DOMAIN='quiz.example.org'
-export WEB_ACME_EMAIL='admin@example.org'
-# По умолчанию ~/.local/share/quizbot-caddy
-export WEB_ACME_DATA_DIR='/var/lib/quizbot-web'
-```
-
-Оставьте `WEB_BIND=127.0.0.1:8443`. Для этого режима не задавайте `WEB_TLS_CERT` и `WEB_TLS_KEY`. Команда `./scripts/web-https.sh deploy` выполнит установку и запустит Caddy вместе с Gunicorn. Caddy получит сертификат у Let’s Encrypt, настроит редирект с HTTP и будет продлевать сертификат во время работы. Админка открывается по `https://ваш-домен/`, а первый выпуск виден в журнале Caddy. Каталог `WEB_ACME_DATA_DIR` должен быть постоянным, принадлежать пользователю запуска и иметь права `0700`. В нём хранятся ключи и сертификаты.
-
-Для постоянного запуска используйте менеджер служб. Пример `/etc/systemd/system/quizbot-web.service` для Linux после `./scripts/web-https.sh setup`:
-
-```ini
-[Unit]
-Description=QuizBot web panel and HTTPS
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=quizbot
-WorkingDirectory=/opt/ChatBot
-EnvironmentFile=/etc/quizbot/web-runtime.env
-StateDirectory=quizbot-web
-StateDirectoryMode=0700
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-NoNewPrivileges=true
-ExecStart=/opt/ChatBot/scripts/web-https.sh serve
-Restart=on-failure
-
-[Install]
-WantedBy=multi-user.target
-```
-
-Замените пользователя и пути на свои. Выполняйте `setup` от того же пользователя, который указан в `User`. После создания файла выполните `sudo systemctl daemon-reload` и `sudo systemctl enable --now quizbot-web.service`. В файле для systemd записывайте переменные в виде `ИМЯ=значение` без `export`. Добавьте параметры Let’s Encrypt, рабочие DSN и секрет Django. Служба должна работать постоянно, чтобы Caddy вовремя продлевал сертификат.
-
 ### Ручная установка и параметры
 
 В каталоге проекта установите зависимости панели отдельно от существующих зависимостей бота.
@@ -297,7 +496,7 @@ python3 -m venv .venv
 | `WEB_SECRET_KEY` | Отдельный случайный секрет, минимум 50 символов. Например, сгенерируйте его в хранилище командой `openssl rand -hex 32`. |
 | `WEB_ALLOWED_HOSTS` | Явные хосты панели через запятую. По умолчанию localhost и 127.0.0.1. |
 | `WEB_AUTH_DSN` | Отдельная база Django для аккаунтов, MFA, сессий и счётчиков. |
-| `WEB_QUIZ_DSN` | PostgreSQL с уже применённой схемой `app/sql/001_init.sql`. |
+| `WEB_QUIZ_DSN` | Рабочая роль панели в базе квиза с применёнными SQL-миграциями из `app/sql/`. |
 | `WEB_PHOTO_HOSTS` | Точный список доверенных публичных HTTPS-хостов фото через запятую. Без списка доступны Telegram file ID. |
 | `WEB_ALLOW_RESET` | Опциональное значение `1` для включения очистки результатов и квиза. По умолчанию операции выключены. |
 | `WEB_TRUST_PROXY` | Опциональное значение `1` для доверенного локального HTTPS-прокси. |
@@ -324,7 +523,7 @@ python3 -m venv .venv
 
 Для ежечасной очистки истёкших сессий и счётчиков установите [службу](deploy/quizbot-cleanup.service) и [таймер](deploy/quizbot-cleanup.timer) в `/etc/systemd/system`. Замените пользователя, путь к виртуальному окружению и файл переменных на параметры вашей службы. Выполните `sudo systemctl daemon-reload`, затем `sudo systemctl enable --now quizbot-cleanup.timer`. Однократный запуск проверяется командой `sudo systemctl start quizbot-cleanup.service`, расписание — `systemctl list-timers quizbot-cleanup.timer`.
 
-Согласуйте с владельцем данных сроки хранения и основания обработки, доступ к выгрузкам, защищённые резервные копии обеих баз, RPO/RTO и проверку восстановления. Перед откатом закройте вход в панель, сохраните согласованные резервные копии и отзовите права её рабочих ролей при выводе из эксплуатации. Схема бота остаётся совместимой со старой версией и сама панель не мигрирует её.
+Согласуйте с владельцем данных сроки хранения и основания обработки, доступ к выгрузкам, защищённые резервные копии обеих баз, RPO/RTO и проверку восстановления. Перед откатом закройте вход в панель, сохраните согласованные резервные копии и отзовите права её рабочих ролей при выводе из эксплуатации. Автоматическая команда `setup` применяет миграции базы квиза. При ручной установке примените файлы из `app/sql/` последовательно от владельца таблиц до выдачи прав.
 
 ### Проверки
 
