@@ -14,7 +14,8 @@ from app.quiz_publication import publish_draw
 logger = logging.getLogger(__name__)
 
 WINDOW_SQL = """
-    SELECT active AND NOT EXISTS (SELECT 1 FROM quiz_draw_result) AS active,
+    SELECT active AND (SELECT pending_chat_id IS NULL FROM quiz_access_settings WHERE singleton)
+           AND NOT EXISTS (SELECT 1 FROM quiz_draw_result) AS active,
            starts_at, ends_at, clock_timestamp() AS checked_at
     FROM quiz_run_settings WHERE singleton
 """

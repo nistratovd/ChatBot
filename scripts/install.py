@@ -4,6 +4,8 @@
 import argparse
 import fcntl
 import getpass
+import grp
+import hashlib
 import ipaddress
 import json
 import os
@@ -75,9 +77,9 @@ def write_private(path, data):
         os.fsync(stream.fileno())
 
 
-def run(*command, env=None, capture=False, check=True):
+def run(*command, env=None, capture=False, check=True, stdin=None):
     result = subprocess.run(
-        command, cwd=ROOT, env=env, capture_output=capture, text=True, check=False
+        command, cwd=ROOT, env=env, input=stdin, capture_output=capture, text=True, check=False
     )
     if check and result.returncode:
         raise InstallError(
@@ -110,10 +112,11 @@ def verify_token(token):
         raise InstallError("Telegram не подтвердил, что токен принадлежит боту.")
 
 
-def bot_credentials():
+def bot_credentials(config):
     if not BOT_ENV.exists() and not BOT_ENV.is_symlink():
         token = getpass.getpass("Токен бота от BotFather: ").strip()
         verify_token(token)
+        config["verified_token_sha256"] = hashlib.sha256(token.encode()).hexdigest()
         password = secrets.token_hex(32)
         write_private(
             BOT_ENV,
@@ -126,7 +129,11 @@ def bot_credentials():
         name, separator, value = line.partition("=")
         if separator and name.strip() in {"BOT_TOKEN", "POSTGRES_PASSWORD"}:
             variables[name.strip()] = value.strip().strip("'\u0022")
-    verify_token(variables.get("BOT_TOKEN", ""))
+    token = variables.get("BOT_TOKEN", "")
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    if config.get("verified_token_sha256") != digest:
+        verify_token(token)
+        config["verified_token_sha256"] = digest
     password = variables.get("POSTGRES_PASSWORD", "")
     if not re.fullmatch(r"[A-Za-z0-9_.~-]+", password):
         raise InstallError(
@@ -388,11 +395,72 @@ def setup_web(config):
     return True
 
 
+PANEL_USER = "quizbot-panel"
+
+
+def prepare_panel_account():
+    try:
+        account = pwd.getpwnam(PANEL_USER)
+    except KeyError:
+        run(
+            "sudo",
+            "useradd",
+            "--system",
+            "--user-group",
+            "--no-create-home",
+            "--home-dir",
+            "/nonexistent",
+            "--shell",
+            "/usr/sbin/nologin",
+            PANEL_USER,
+        )
+        account = pwd.getpwnam(PANEL_USER)
+    if (
+        account.pw_uid in (0, os.getuid())
+        or grp.getgrgid(account.pw_gid).gr_name != PANEL_USER
+        or account.pw_shell != "/usr/sbin/nologin"
+        or account.pw_dir != "/nonexistent"
+        or os.getgrouplist(PANEL_USER, account.pw_gid) != [account.pw_gid]
+    ):
+        raise InstallError("Для службы требуется отдельная системная учётная запись quizbot-panel.")
+    if not shutil.which("setfacl"):
+        apt("acl")
+    for directory in (*reversed(ROOT.parents), ROOT, ROOT / "scripts"):
+        if run("sudo", "-u", PANEL_USER, "test", "-x", str(directory), check=False).returncode:
+            run("sudo", "setfacl", "-m", f"u:{PANEL_USER}:--x", str(directory))
+    run(
+        "sudo",
+        "setfacl",
+        "-R",
+        "-m",
+        f"u:{PANEL_USER}:rX",
+        str(ROOT / "app"),
+        str(ROOT / ".venv-web"),
+        str(ROOT / "manage.py"),
+        str(ROOT / "scripts/web-https.sh"),
+    )
+
+
 def install_systemd(config, account):
     marker = f"# QuizBot installer: {ROOT} ({account})"
     current = run("systemctl", "cat", WEB_SERVICE, capture=True, check=False)
     if current.returncode == 0 and marker not in current.stdout.splitlines():
         raise InstallError("Служба веб-панели управляется другой установкой.")
+    prepare_panel_account()
+    runtime_settings = config["web"].copy()
+    credentials = ""
+    if config["mode"] == "cert":
+        for key in ("WEB_TLS_CERT", "WEB_TLS_KEY"):
+            source = runtime_settings[key]
+            if any(ord(char) < 32 for char in source):
+                raise InstallError("Некорректный путь к файлу TLS.")
+            credentials += (
+                "LoadCredential="
+                + json.dumps(key + ":" + source.replace("%", "%%"), ensure_ascii=False)
+                + "\n"
+            )
+            runtime_settings[key] = f"/run/credentials/{WEB_SERVICE}/{key}"
+    protection = f"ProtectSystem=strict\nPrivateTmp=true\nInaccessiblePaths=-{BOT_ENV} -{CONFIG}"
     capability = "AmbientCapabilities=CAP_NET_BIND_SERVICE\n" if config["mode"] == "acme" else ""
     web = f"""{marker}
 [Unit]
@@ -402,8 +470,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User={account}
-WorkingDirectory={ROOT}
+User={PANEL_USER}
+{protection}
+{credentials}WorkingDirectory={ROOT}
 EnvironmentFile={RUNTIME}
 StateDirectory=quizbot-web
 StateDirectoryMode=0700
@@ -423,7 +492,7 @@ WantedBy=multi-user.target
             runtime,
             "".join(
                 f"{key}={json.dumps(value, ensure_ascii=False)}\n"
-                for key, value in config["web"].items()
+                for key, value in runtime_settings.items()
             ),
         )
         run("sudo", "install", "-o", "root", "-g", "root", "-m", "0600", str(runtime), str(RUNTIME))
@@ -435,7 +504,8 @@ WantedBy=multi-user.target
             timer = "quizbot-cleanup.timer"
             cleanup = (ROOT / "deploy" / service).read_text(encoding="utf-8")
             cleanup = cleanup.replace("/opt/ChatBot", str(ROOT)).replace(
-                "User=quizbot", f"User={account}"
+                "NoNewPrivileges=true",
+                f"NoNewPrivileges=true\nInaccessiblePaths=-{BOT_ENV} -{CONFIG}",
             )
             (temp / service).write_text(cleanup, encoding="utf-8")
             run("sudo", "install", "-m", "0644", str(temp / service), str(UNITS / service))
@@ -528,10 +598,10 @@ def install(args, account):
         if config["project"] != str(ROOT):
             raise InstallError("Настройки установщика относятся к другому каталогу проекта.")
         print("Использую сохранённые настройки установки.")
-        if args.skip_quiz_settings and config.get("quiz"):
-            config["quiz"] = []
+        previous_digest = config.get("verified_token_sha256")
+        password = bot_credentials(config)
+        if config.get("verified_token_sha256") != previous_digest:
             store_state(state, config)
-        password = bot_credentials()
     else:
         if args.skip_quiz_settings:
             raise InstallError("--skip-quiz-settings доступен после первого запуска.")
@@ -541,7 +611,7 @@ def install(args, account):
         if config["web"] and run("sudo", "test", "-e", str(RUNTIME), check=False).returncode == 0:
             raise InstallError("Найден существующий файл веб-панели. Продолжите установку вручную.")
         check_ports(config)
-        password = bot_credentials()
+        password = bot_credentials(config)
         config["project"] = str(ROOT)
         if config["web"]:
             db_options(config, password)
@@ -567,6 +637,41 @@ def install(args, account):
             "-f",
             "compose.build-ca.yaml",
         ]
+    quiz_options = config.get("quiz", [])
+    if "--membership-chat" in quiz_options:
+        target = quiz_options[quiz_options.index("--membership-chat") + 1]
+        if not chat_id(target):
+            raise InstallError("Некорректный ID чата в настройках установки.")
+        run(*command, "stop", "bot")
+        run(*command, "up", "-d", "--build", "--wait", "--wait-timeout", "120", "postgres")
+        migration = (ROOT / "app/sql/002_telegram_access.sql").read_text(encoding="utf-8")
+        run(
+            *command,
+            "exec",
+            "-T",
+            "postgres",
+            "psql",
+            "-X",
+            "-1",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-v",
+            f"target={target}",
+            "-U",
+            "quiz",
+            "-d",
+            "quiz_bot",
+            "-f",
+            "-",
+            stdin=migration
+            + """
+                UPDATE public.quiz_access_settings SET pending_chat_id=:'target'::bigint
+                WHERE singleton AND chat_id IS DISTINCT FROM :'target'::bigint;
+            """,
+        )
+    if args.skip_quiz_settings and quiz_options:
+        config["quiz"] = []
+        store_state(state, config)
     run(*command, "up", "-d", "--build", "--wait", "--wait-timeout", "120")
     run(*command, "exec", "-T", "postgres", "pg_isready", "-U", "quiz", "-d", "quiz_bot")
     if not config["web"]:

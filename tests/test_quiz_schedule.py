@@ -13,6 +13,7 @@ from django.db import connections
 from app.quiz_publication import confirm_channel_publication, publish_draw
 from app.quiz_run import QuizClosed, draw_due_winners
 from app.repository import QuizRepository
+from app.web import quiz
 from tests.web_support import WebTestCase
 
 
@@ -86,6 +87,17 @@ class QuizScheduleTests(WebTestCase):
                     await repo.get_or_create_active_attempt(actor)
                 await pool.execute("UPDATE quiz_run_settings SET active=TRUE")
                 attempt = await repo.get_or_create_active_attempt(actor)
+                await pool.execute("UPDATE quiz_access_settings SET pending_chat_id=-1001")
+                policy = await repo.access_policy(actor.id)
+                self.assertEqual(policy.chat_id, -1001)
+                self.assertFalse(policy.bot_is_admin)
+                with self.assertRaises(QuizClosed):
+                    await repo.get_or_create_active_attempt(actor)
+                with self.assertRaises(QuizClosed):
+                    await repo.save_answer(
+                        attempt_id=attempt.id, user=actor, question_id=1, option_id=1
+                    )
+                await pool.execute("UPDATE quiz_access_settings SET pending_chat_id=NULL")
                 await pool.execute("UPDATE quiz_run_settings SET ends_at=clock_timestamp()")
                 with self.assertRaisesRegex(QuizClosed, "завершён"):
                     await repo.save_answer(
@@ -264,12 +276,24 @@ class QuizScheduleTests(WebTestCase):
 
     def test_manually_close_and_queue_existing_draft(self):
         self.log_in()
+        old = self.get("/quiz/").context["current"]["revision"]
+        self.create_draw_result()
+        quiz.reset_results(with_questions=False, expected_draw=quiz.published_draw())
+        self.sql("UPDATE quiz_run_settings SET active=TRUE")
         self.sql("""
             INSERT INTO quiz_attempts (telegram_user_id, username, started_at, completed_at,
                                        total_questions, correct_answers)
             VALUES (21, 'manual_winner', NOW()-interval '2 minutes', NOW()-interval '1 minute', 10, 10)
         """)
-        self.assertRedirects(self.post("/quiz/close/", {}), "/quiz/", fetch_redirect_response=False)
+        for stale in ({}, {"revision": old}):
+            self.post("/quiz/close/", stale)
+            self.assertEqual(self.sql("SELECT draw_requested FROM quiz_run_settings"), [(False,)])
+        revision = self.get("/quiz/").context["current"]["revision"]
+        self.assertRedirects(
+            self.post("/quiz/close/", {"revision": revision}),
+            "/quiz/",
+            fetch_redirect_response=False,
+        )
         self.assertEqual(
             self.sql("SELECT active, draw_requested FROM quiz_run_settings"), [(False, True)]
         )

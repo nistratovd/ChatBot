@@ -17,3 +17,7 @@ CREATE TABLE IF NOT EXISTS public.quiz_access_settings (
 );
 
 INSERT INTO public.quiz_access_settings (singleton) VALUES (TRUE) ON CONFLICT DO NOTHING;
+
+-- The installer may select a chat before Telegram reports the bot's membership.
+ALTER TABLE public.quiz_access_settings ADD COLUMN IF NOT EXISTS pending_chat_id BIGINT
+    CHECK (pending_chat_id < 0);

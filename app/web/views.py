@@ -472,6 +472,7 @@ def telegram_access(request):
             "form": form,
             "chats": chats,
             "selected": settings["chat_id"],
+            "pending_chat_id": settings["pending_chat_id"],
         },
     )
 
@@ -617,14 +618,14 @@ def access_clear(request):
 @require_POST
 def close_quiz(request):
     try:
-        scheduled = quiz.request_draw()
+        scheduled = quiz.request_draw(request.POST.get("revision"))
     except (DatabaseError, quiz.QuizBusy):
         scheduled = False
     if scheduled:
         audit("quiz_manual_draw_requested", request)
         messages.success(request, "Приём ответов завершён. Бот подготовит итог.")
     else:
-        messages.error(request, "Сейчас нельзя завершить этот раунд.")
+        messages.error(request, "Раунд изменился или уже закрыт. Обновите страницу и проверьте расписание.")
     return redirect("quiz-schedule")
 
 

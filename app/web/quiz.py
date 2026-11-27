@@ -141,7 +141,7 @@ def dashboard():
                    count(*), count(completed_at),
                    (SELECT count(*) FROM successful_users),
                    (SELECT count(*) FROM quiz_allowed_users),
-                   (SELECT chat_id IS NOT NULL FROM quiz_access_settings WHERE singleton)
+                   (SELECT COALESCE(pending_chat_id, chat_id) IS NOT NULL FROM quiz_access_settings WHERE singleton)
             FROM quiz_attempts
         """)
         questions, attempts, finished, winners, access_count, membership_enabled = db.fetchone()
@@ -314,7 +314,7 @@ def quiz_schedule():
     with cursor() as db:
         db.execute("""
             SELECT active, starts_at, ends_at, automatic_draw, min_correct_percent,
-                   winner_count, announcement_template, publication_chat_id, completion_message, draw_requested, CASE
+                   winner_count, announcement_template, publication_chat_id, completion_message, draw_requested, revision::text, CASE
                     WHEN draw_requested THEN 'ended'
                     WHEN NOT active THEN 'paused'
                     WHEN starts_at > clock_timestamp() THEN 'waiting'
@@ -323,7 +323,7 @@ def quiz_schedule():
                    END
             FROM quiz_run_settings WHERE singleton
         """)
-        *fields, draw_requested, status = db.fetchone()
+        *fields, draw_requested, revision, status = db.fetchone()
         db.execute("""
             SELECT r.eligible_count, jsonb_array_length(r.winners), r.announcement, r.min_correct_percent,
                    r.requested_count, r.publication_state, r.telegram_message_id, c.title, c.can_post_messages,
@@ -349,6 +349,7 @@ def quiz_schedule():
     )
     result = dict(zip(result_fields, row, strict=True)) if row else None
     current = dict(zip(SCHEDULE_FIELDS, fields, strict=True))
+    current["revision"] = revision
     current["draw_requested"] = draw_requested
     return current, status, result
 
@@ -373,7 +374,7 @@ def save_quiz_schedule(fields):
         db.execute(
             """
             UPDATE quiz_run_settings
-            SET active=%s, starts_at=%s, ends_at=%s, automatic_draw=%s, min_correct_percent=%s,
+            SET revision=gen_random_uuid(), active=%s, starts_at=%s, ends_at=%s, automatic_draw=%s, min_correct_percent=%s,
                 winner_count=%s, announcement_template=%s, publication_chat_id=%s, completion_message=%s
             WHERE singleton AND NOT draw_requested
               AND NOT COALESCE(active AND automatic_draw AND ends_at <= clock_timestamp(), FALSE)
@@ -399,10 +400,10 @@ def save_quiz_schedule(fields):
 def telegram_access_settings():
     with cursor() as db:
         db.execute("""
-            SELECT chat_id, denied_message, welcome_message
+            SELECT chat_id, denied_message, welcome_message, pending_chat_id
             FROM quiz_access_settings WHERE singleton
         """)
-        chat_id, denied, welcome = db.fetchone()
+        chat_id, denied, welcome, pending = db.fetchone()
         db.execute(
             """
             SELECT chat_id, title, chat_type, bot_status FROM quiz_telegram_chats
@@ -413,6 +414,7 @@ def telegram_access_settings():
         )
         return {
             "chat_id": chat_id,
+            "pending_chat_id": pending,
             "denied_message": denied,
             "welcome_message": welcome,
         }, db.fetchall()
@@ -420,7 +422,9 @@ def telegram_access_settings():
 
 def membership_enabled():
     with cursor() as db:
-        db.execute("SELECT chat_id IS NOT NULL FROM quiz_access_settings WHERE singleton")
+        db.execute(
+            "SELECT COALESCE(pending_chat_id, chat_id) IS NOT NULL FROM quiz_access_settings WHERE singleton"
+        )
         return db.fetchone()[0]
 
 
@@ -429,8 +433,9 @@ def save_telegram_access(fields):
     with cursor() as db:
         db.execute(
             """
-            UPDATE quiz_access_settings SET chat_id=%s, denied_message=%s, welcome_message=%s
-            WHERE singleton AND (%s::bigint IS NULL OR chat_id=%s OR EXISTS (
+            UPDATE quiz_access_settings SET pending_chat_id=NULL, chat_id=%s, denied_message=%s, welcome_message=%s
+            WHERE singleton AND (pending_chat_id IS NULL OR pending_chat_id=%s)
+              AND (%s::bigint IS NULL OR (pending_chat_id IS NULL AND chat_id=%s) OR EXISTS (
                 SELECT 1 FROM quiz_telegram_chats WHERE chat_id=%s AND bot_status='administrator'
             ))
         """,
@@ -438,6 +443,7 @@ def save_telegram_access(fields):
                 selected,
                 fields["denied_message"],
                 fields["welcome_message"],
+                selected,
                 selected,
                 selected,
                 selected,
@@ -513,9 +519,10 @@ def clear_access():
         db.execute("DELETE FROM quiz_allowed_users")
 
 
-def request_draw():
+def request_draw(revision):
     with cursor(lock_quiz=True) as db:
-        db.execute("""
+        db.execute(
+            """
             WITH timing AS (SELECT clock_timestamp() AS now)
             UPDATE quiz_run_settings s
             SET active=FALSE, draw_requested=TRUE,
@@ -523,11 +530,13 @@ def request_draw():
                                    timing.now - interval '1 microsecond'),
                 ends_at=LEAST(s.ends_at, timing.now)
             FROM timing
-            WHERE s.singleton AND NOT s.draw_requested
+            WHERE s.singleton AND s.revision::text=%s AND NOT s.draw_requested
               AND (s.starts_at IS NULL OR s.starts_at < timing.now)
               AND NOT EXISTS (SELECT 1 FROM quiz_draw_result)
               AND (s.starts_at IS NOT NULL OR EXISTS (SELECT 1 FROM quiz_attempts))
-        """)
+        """,
+            (revision,),
+        )
         return db.rowcount == 1
 
 
@@ -665,6 +674,8 @@ def reset_results(*, with_questions, expected_draw):
         db.execute("DELETE FROM user_answers")
         db.execute("DELETE FROM quiz_attempts")
         db.execute("DELETE FROM quiz_draw_result")
-        db.execute("UPDATE quiz_run_settings SET active=FALSE, draw_requested=FALSE")
+        db.execute(
+            "UPDATE quiz_run_settings SET revision=gen_random_uuid(), active=FALSE, draw_requested=FALSE"
+        )
         if with_questions:
             db.execute("DELETE FROM questions")

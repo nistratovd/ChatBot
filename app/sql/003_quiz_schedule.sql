@@ -31,3 +31,5 @@ INSERT INTO public.quiz_run_settings (singleton) VALUES (TRUE) ON CONFLICT DO NO
 
 CREATE INDEX IF NOT EXISTS idx_quiz_attempts_completed_draw
     ON public.quiz_attempts (completed_at) WHERE completed_at IS NOT NULL;
+
+ALTER TABLE public.quiz_run_settings ADD COLUMN IF NOT EXISTS revision UUID NOT NULL DEFAULT gen_random_uuid();

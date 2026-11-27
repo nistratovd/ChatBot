@@ -27,7 +27,8 @@ class QuizRepository:
             """
             SELECT NOT EXISTS (SELECT 1 FROM quiz_allowed_users)
                        OR EXISTS (SELECT 1 FROM quiz_allowed_users WHERE telegram_user_id=$1),
-                   s.chat_id, COALESCE(c.bot_status = 'administrator', FALSE),
+                   COALESCE(s.pending_chat_id, s.chat_id),
+                   s.pending_chat_id IS NULL AND COALESCE(c.bot_status = 'administrator', FALSE),
                    s.denied_message, s.welcome_message
             FROM quiz_access_settings s
             LEFT JOIN quiz_telegram_chats c ON c.chat_id=s.chat_id
