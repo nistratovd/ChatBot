@@ -1,6 +1,9 @@
 services:
   postgres:
-    image: postgres:16-alpine
+    build:
+      context: .
+      dockerfile: Dockerfile.postgres
+    image: quizbot-postgres:16
     restart: unless-stopped
     environment:
       POSTGRES_DB: quiz_bot
@@ -8,7 +11,6 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-quiz_password}
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      - ./app/sql/001_init.sql:/docker-entrypoint-initdb.d/001_init.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U quiz -d quiz_bot"]
       interval: 5s
@@ -25,10 +27,9 @@ services:
         condition: service_healthy
     env_file:
       - .env
+    network_mode: "service:postgres"
     environment:
-      DATABASE_URL: postgresql://quiz:${POSTGRES_PASSWORD:-quiz_password}@postgres:5432/quiz_bot
-    volumes:
-      - ./app:/app/app
+      DATABASE_URL: postgresql://quiz:${POSTGRES_PASSWORD:-quiz_password}@127.0.0.1:5432/quiz_bot
     security_opt:
       - no-new-privileges:true
     cap_drop:

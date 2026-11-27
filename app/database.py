@@ -1,6 +1,41 @@
+import os
+from urllib.parse import parse_qs, unquote, urlsplit
+
 import asyncpg
 
 from app.config import get_database_settings
+
+
+def require_verified_database_url(dsn: str) -> None:
+    try:
+        url = urlsplit(dsn)
+        options = parse_qs(url.query, keep_blank_values=True)
+        authority = url.netloc.rsplit("@", 1)[-1]
+        if url.scheme not in {"postgresql", "postgres"} or url.netloc.count("@") > 1:
+            raise ValueError
+        requested = options.get("host", [os.environ.get("PGHOST", "")])
+        addresses = [
+            unquote(urlsplit(f"//{entry}").hostname or "") if not entry.startswith("/") else entry
+            for entry in (authority or requested[0]).split(",")
+        ]
+        mode = options.get("sslmode", [os.environ.get("PGSSLMODE", "")])
+    except ValueError:
+        raise ValueError("Некорректный адрес PostgreSQL.") from None
+    local = {"", "localhost", "127.0.0.1", "::1"}
+    if (
+        len(requested) != 1
+        or "hostaddr" in options
+        or os.environ.get("PGHOSTADDR")
+        or "service" in options
+        or os.environ.get("PGSERVICE")
+    ):
+        raise ValueError("Укажите PostgreSQL через host или локальный сокет.")
+    if any(host not in local and not host.startswith("/") for host in addresses) and mode != [
+        "verify-full"
+    ]:
+        raise ValueError(
+            "Для удалённого PostgreSQL укажите sslmode=verify-full и доверенный sslrootcert."
+        )
 
 
 async def create_pool(
@@ -19,6 +54,7 @@ async def create_pool(
         min_size = min_size or 5
         max_size = max_size or 30
 
+    require_verified_database_url(database_url)
     return await asyncpg.create_pool(
         dsn=database_url,
         min_size=min_size,

@@ -6,18 +6,14 @@ import asyncpg
 from pydantic import ValidationError
 
 from app.database import create_pool
-from app.quiz_run import PublicationInProgress
-from app.repository import QuizRepository, apply_schema, reset_database
+from app.repository import QuizRepository, apply_schema
 from app.security import mask_sensitive_text
 
 
 async def main() -> None:
     args = parse_args()
-    if args.command == "reset-db" and not args.yes:
-        raise SystemExit(
-            "Команда очистки удаляет данные без восстановления. "
-            "Добавьте --yes, чтобы подтвердить запуск."
-        )
+    if args.command == "reset-db":
+        raise SystemExit("Очистка доступна в веб-панели: Обслуживание.")
     if args.command == "allow-users" and args.action == "clear" and not args.yes:
         raise SystemExit(
             "Команда очистки списка доступа удаляет всех разрешённых пользователей. "
@@ -27,22 +23,14 @@ async def main() -> None:
     pool = await connect_to_database(args.database_url)
     try:
         await apply_schema(pool)
-        if args.command == "reset-db":
-            try:
-                await reset_database(pool, include_questions=args.with_questions)
-            except PublicationInProgress:
-                raise SystemExit("Идёт публикация итогов. Повторите очистку позже.") from None
-            print_reset_result(include_questions=args.with_questions)
-        elif args.command == "allow-users":
+        if args.command == "allow-users":
             await handle_allow_users(args, QuizRepository(pool))
     finally:
         await pool.close()
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Сервисные команды Telegram Quiz Bot для тестирования."
-    )
+    parser = argparse.ArgumentParser(description="Управление списком доступа Telegram Quiz Bot.")
     parser.add_argument(
         "--database-url",
         help="PostgreSQL DSN. Если не указан, используется DATABASE_URL из окружения или .env.",
@@ -51,8 +39,7 @@ def parse_args() -> argparse.Namespace:
 
     reset_parser = subparsers.add_parser(
         "reset-db",
-        description="Очистить данные квиза в PostgreSQL перед тестовым запуском.",
-        help="очистить попытки, ответы и победителей; вопросы оставить по умолчанию",
+        help="очистка перенесена в веб-панель",
     )
     reset_parser.add_argument(
         "--database-url",
@@ -62,12 +49,12 @@ def parse_args() -> argparse.Namespace:
     reset_parser.add_argument(
         "--with-questions",
         action="store_true",
-        help="дополнительно удалить вопросы и варианты ответов.",
+        help=argparse.SUPPRESS,
     )
     reset_parser.add_argument(
         "--yes",
         action="store_true",
-        help="обязательное подтверждение необратимой очистки.",
+        help=argparse.SUPPRESS,
     )
 
     allow_parser = subparsers.add_parser(
@@ -160,34 +147,21 @@ def normalize_username(username: str | None) -> str | None:
     return username.removeprefix("@")
 
 
-def print_reset_result(*, include_questions: bool) -> None:
-    if include_questions:
-        print("База квиза полностью очищена: вопросы, варианты, попытки и ответы удалены.")
-    else:
-        print("Тестовые данные очищены: попытки, ответы и победители удалены; вопросы сохранены.")
-
-
 async def connect_to_database(database_url: str | None) -> asyncpg.Pool:
     try:
         return await create_pool(
             database_url=database_url, application_name="telegram_quiz_maintenance"
         )
-    except (OSError, asyncpg.PostgresError, ValidationError) as exc:
-        raise SystemExit(build_connection_error(exc)) from exc
+    except (OSError, asyncpg.PostgresError, ValidationError, ValueError) as exc:
+        raise SystemExit(build_connection_error(exc)) from None
 
 
 def build_connection_error(exc: BaseException) -> str:
     hint = (
-        "Не удалось подключиться к PostgreSQL для сервисной очистки.\n"
+        "Не удалось подключиться к PostgreSQL.\n"
         f"Причина: {mask_sensitive_text(str(exc))}\n\n"
         "Проверьте, что PostgreSQL запущен и DATABASE_URL указывает на доступный хост.\n"
-        "Если запускаете команду внутри Docker Compose, используйте:\n"
-        "  docker compose up -d postgres\n"
-        "  docker compose run --rm bot python -m app.maintenance reset-db --yes\n\n"
-        "Если запускаете команду с хоста, сервисное имя `postgres` не резолвится. "
-        "Передайте локальный адрес БД, например:\n"
-        "  python -m app.maintenance reset-db --yes "
-        "--database-url postgresql://quiz:quiz_password@127.0.0.1:5432/quiz_bot"
+        "Для стандартного Docker Compose и подключения с хоста используйте 127.0.0.1."
     )
     if isinstance(exc, socket.gaierror):
         return f"{hint}\n\nОшибка DNS означает, что имя хоста из DATABASE_URL сейчас недоступно."

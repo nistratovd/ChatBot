@@ -1,0 +1,9 @@
+services:
+  bot:
+    build:
+      secrets:
+        - build_ca
+
+secrets:
+  build_ca:
+    file: ${QUIZBOT_BUILD_CA:?Set QUIZBOT_BUILD_CA to a trusted CA bundle file}

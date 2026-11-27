@@ -8,6 +8,7 @@ from pathlib import Path
 
 import asyncpg
 
+from app.database import require_verified_database_url
 from app.security import format_plain_value, sanitize_csv_cell
 
 COLUMNS: dict[str, Sequence[str]] = {
@@ -103,8 +104,20 @@ QUERIES = {
 async def main() -> None:
     args = parse_args()
     database_url = get_database_url(args.database_url)
-    rows = await fetch_rows(database_url, args.report)
-    write_rows(rows, COLUMNS[args.report], args.format)
+    try:
+        require_verified_database_url(database_url)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    if args.format == "csv":
+        await stream_csv(database_url, args.report)
+    else:
+        rows = await fetch_rows(database_url, args.report)
+        write_table(rows[:1000], COLUMNS[args.report])
+        if len(rows) > 1000:
+            print(
+                "Показаны первые 1000 строк. Для полной выгрузки используйте --format csv.",
+                file=sys.stderr,
+            )
 
 
 def parse_args() -> argparse.Namespace:
@@ -159,23 +172,22 @@ def read_env_file(path: Path = Path(".env")) -> dict[str, str]:
 async def fetch_rows(database_url: str, report: str) -> list[asyncpg.Record]:
     conn = await asyncpg.connect(dsn=database_url, command_timeout=10)
     try:
-        return await conn.fetch(QUERIES[report])
+        return await conn.fetch(QUERIES[report] + " LIMIT 1001")
     finally:
         await conn.close()
 
 
-def write_rows(rows: Sequence[asyncpg.Record], columns: Sequence[str], output_format: str) -> None:
-    if output_format == "csv":
-        write_csv(rows, columns)
-        return
-    write_table(rows, columns)
-
-
-def write_csv(rows: Sequence[asyncpg.Record], columns: Sequence[str]) -> None:
-    writer = csv.DictWriter(sys.stdout, fieldnames=columns, extrasaction="ignore")
-    writer.writeheader()
-    for row in rows:
-        writer.writerow({column: sanitize_csv_cell(row[column]) for column in columns})
+async def stream_csv(database_url: str, report: str) -> None:
+    conn = await asyncpg.connect(dsn=database_url, command_timeout=10)
+    columns = COLUMNS[report]
+    writer = csv.writer(sys.stdout)
+    try:
+        async with conn.transaction(readonly=True):
+            writer.writerow(columns)
+            async for row in conn.cursor(QUERIES[report], prefetch=100):
+                writer.writerow([sanitize_csv_cell(row[column]) for column in columns])
+    finally:
+        await conn.close()
 
 
 def write_table(rows: Sequence[asyncpg.Record], columns: Sequence[str]) -> None:

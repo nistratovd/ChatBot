@@ -1,6 +1,9 @@
 import csv
 import time
+from datetime import datetime
+from functools import partial
 from pathlib import Path
+from uuid import UUID
 
 import django_otp
 from django.conf import settings
@@ -8,8 +11,15 @@ from django.contrib import messages
 from django.contrib.auth import authenticate
 from django.contrib.auth import login as start_session
 from django.contrib.auth import logout as end_session
+from django.core import signing
 from django.db import DatabaseError, IntegrityError
-from django.http import FileResponse, Http404, HttpResponse, HttpResponseForbidden
+from django.http import (
+    FileResponse,
+    Http404,
+    HttpResponse,
+    HttpResponseForbidden,
+    StreamingHttpResponse,
+)
 from django.shortcuts import redirect, render
 from django.utils import timezone
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
@@ -21,6 +31,7 @@ from app.web.forms import (
     MAX_OPTIONS,
     AccessForm,
     ConfirmationForm,
+    DraftPublicationForm,
     ImportForm,
     LoginForm,
     OptionSet,
@@ -46,7 +57,12 @@ ACCESS_RESET = {
         "Список будет очищен. Любой пользователь Telegram сможет начать опрос.",
     ),
 }
-RESULT_RESETS = {
+ROUND_ACTIONS = {
+    "archive": (
+        "Архивировать раунд",
+        "АРХИВ",
+        "Панель сохранит снимок раунда. Вопросы и результаты останутся доступны в рабочих отчётах.",
+    ),
     "results": (
         "Очистить результаты",
         "РЕЗУЛЬТАТЫ",
@@ -180,42 +196,81 @@ def display_row(row):
     ]
 
 
+def report_cursor(request, kind):
+    token = request.GET.get("before")
+    if not token:
+        return None
+    try:
+        report_kind, timestamp, row_id = signing.loads(token, salt="quiz-report", max_age=3600)
+        if report_kind != kind:
+            raise ValueError
+        return datetime.fromisoformat(timestamp), row_id
+    except (signing.BadSignature, TypeError, ValueError):
+        raise Http404 from None
+
+
 @require_GET
 def report(request, kind):
     if kind not in quiz.REPORTS:
         raise Http404
     title, columns = quiz.REPORTS[kind]
-    context = page_context(request, lambda page: quiz.report_rows(kind, page))
-    context["rows"] = [display_row(row) for row in context["rows"]]
+    before = report_cursor(request, kind)
+    rows = quiz.report_rows(kind, before)
+    next_cursor = None
+    if len(rows) > quiz.PAGE_SIZE:
+        timestamp, row_id = rows[quiz.PAGE_SIZE - 1][-2:]
+        next_cursor = signing.dumps([kind, timestamp.isoformat(), row_id], salt="quiz-report")
     return render(
         request,
         "report.html",
         {
-            **context,
+            "rows": [display_row(row[:-2]) for row in rows[: quiz.PAGE_SIZE]],
+            "before": request.GET.get("before", ""),
+            "next_cursor": next_cursor,
             "title": title,
             "section": "reports",
             "kind": kind,
             "reports": quiz.REPORTS,
             "columns": columns,
+            "export_limit": quiz.REPORT_EXPORT_LIMIT,
         },
     )
+
+
+class CSVBuffer:
+    def write(self, value):
+        return value
 
 
 @require_GET
 def export(request, kind):
     if kind not in quiz.REPORTS:
         raise Http404
-    page = parse_page(request.GET.get("page", "1"))
-    rows = quiz.export_rows(kind, page)
+    columns = quiz.REPORTS[kind][1]
+    audit("report_export", request, detail=kind)
+    if request.GET.get("all") == "1":
+
+        def export_all():
+            writer = csv.writer(CSVBuffer())
+            yield "\ufeff" + writer.writerow(columns)
+            for row in quiz.stream_report(kind):
+                yield writer.writerow(sanitize_csv_cell(value) for value in display_row(row))
+
+        return StreamingHttpResponse(
+            export_all(),
+            content_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{kind}.csv"'},
+        )
+
+    rows = quiz.report_rows(kind, report_cursor(request, kind))[: quiz.PAGE_SIZE]
     response = HttpResponse(
         content_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="{kind}-{page}.csv"'},
+        headers={"Content-Disposition": f'attachment; filename="{kind}-page.csv"'},
     )
     response.write("\ufeff")
     writer = csv.writer(response)
-    writer.writerow(quiz.REPORTS[kind][1])
-    writer.writerows([sanitize_csv_cell(value) for value in display_row(row)] for row in rows)
-    audit("report_export", request, detail=kind)
+    writer.writerow(columns)
+    writer.writerows([sanitize_csv_cell(value) for value in display_row(row[:-2])] for row in rows)
     return response
 
 
@@ -330,7 +385,11 @@ def access(request):
 @require_http_methods(READ_WRITE)
 def quiz_schedule(request):
     current, status, result = quiz.quiz_schedule()
-    locked = bool(result) or (status == "ended" and current["automatic_draw"])
+    locked = (
+        bool(result)
+        or current["draw_requested"]
+        or (status == "ended" and current["automatic_draw"])
+    )
     form = QuizScheduleForm(
         request.POST if request.method == "POST" else None,
         initial=current,
@@ -350,7 +409,11 @@ def quiz_schedule(request):
                     audit("quiz_schedule_saved", request)
                     messages.success(request, "Настройки квиза сохранены.")
                     return redirect("quiz-schedule")
-                form.add_error(None, "Расписание или права бота изменились. Обновите страницу.")
+                form.add_error(
+                    None,
+                    "После начала прохождения даты и правила розыгрыша фиксируются. "
+                    "Проверьте также права бота на публикацию.",
+                )
     return render(
         request,
         "quiz_schedule.html",
@@ -363,6 +426,9 @@ def quiz_schedule(request):
             "result": result,
             "locked": locked,
             "time_zone": settings.TIME_ZONE,
+            "draft_form": DraftPublicationForm(channels=quiz.publication_channels(None))
+            if result and result["publication_state"] == "draft"
+            else None,
         },
     )
 
@@ -453,6 +519,9 @@ def confirm_action(
                     request, "Последнего участника можно удалить через «Открыть доступ всем»."
                 )
                 return redirect(back)
+        except quiz.UnpublishedResult:
+            messages.error(request, "Операция доступна после подтверждённой публикации в Telegram.")
+            return redirect(back)
         except (DatabaseError, quiz.QuizBusy, quiz.ContentInUse) as exc:
             audit("operation_failed", request, detail=section)
             messages.error(
@@ -535,6 +604,92 @@ def access_clear(request):
     )
 
 
+@require_POST
+def close_quiz(request):
+    try:
+        scheduled = quiz.request_draw()
+    except (DatabaseError, quiz.QuizBusy):
+        scheduled = False
+    if scheduled:
+        audit("quiz_manual_draw_requested", request)
+        messages.success(request, "Приём ответов завершён. Бот подготовит итог.")
+    else:
+        messages.error(request, "Сейчас нельзя завершить этот раунд.")
+    return redirect("quiz-schedule")
+
+
+@require_POST
+def publish_draft(request):
+    form = DraftPublicationForm(request.POST, channels=quiz.publication_channels(None))
+    queued = False
+    if form.is_valid():
+        try:
+            queued = quiz.queue_draft_publication(form.cleaned_data["channel"])
+        except (DatabaseError, quiz.QuizBusy):
+            audit("quiz_draft_queue_failed", request)
+    if queued:
+        audit("quiz_draft_queued", request)
+        messages.success(request, "Итог поставлен в очередь публикации.")
+    else:
+        messages.error(request, "Не удалось поставить итог в очередь. Проверьте права бота.")
+    return redirect("quiz-schedule")
+
+
+@require_POST
+def retry_publication(request):
+    try:
+        queued = quiz.retry_publication()
+    except (DatabaseError, quiz.QuizBusy):
+        queued = False
+    if queued:
+        audit("quiz_publication_retry", request)
+        messages.success(request, "Итог поставлен в очередь повторной отправки.")
+    else:
+        messages.error(request, "Повторная отправка сейчас недоступна.")
+    return redirect("quiz-schedule")
+
+
+@require_GET
+def archive_list(request):
+    try:
+        before = UUID(request.GET["before"]) if "before" in request.GET else None
+    except ValueError:
+        raise Http404 from None
+    rows = quiz.archives(before)
+    return render(
+        request,
+        "archives.html",
+        {
+            "title": "Архив квизов",
+            "section": "maintenance",
+            "rows": rows[: quiz.PAGE_SIZE],
+            "next": rows[quiz.PAGE_SIZE - 1][0] if len(rows) > quiz.PAGE_SIZE else None,
+        },
+    )
+
+
+@require_GET
+def archive_export(request, archive_id):
+    metadata = quiz.archive_metadata(archive_id)
+    if metadata is None:
+        raise Http404
+
+    def document():
+        yield '{"round":' + metadata + ',"entries":['
+        separator = ""
+        for entry in quiz.archive_entries(archive_id):
+            yield separator + entry
+            separator = ","
+        yield "]}"
+
+    audit("quiz_archive_export", request)
+    return StreamingHttpResponse(
+        document(),
+        content_type="application/json",
+        headers={"Content-Disposition": f'attachment; filename="quiz-{archive_id}.json"'},
+    )
+
+
 @require_GET
 def maintenance(request):
     return render(
@@ -544,6 +699,7 @@ def maintenance(request):
             "title": "Обслуживание",
             "section": "maintenance",
             "reset_enabled": settings.WEB_ALLOW_RESET,
+            "publication_ready": quiz.published_draw() is not None,
         },
     )
 
@@ -553,17 +709,28 @@ def reset(request, scope):
     if not settings.WEB_ALLOW_RESET:
         audit("reset_disabled", request)
         return HttpResponseForbidden("Очистка выключена.")
-    if scope not in RESULT_RESETS:
+    if scope not in ROUND_ACTIONS:
         raise Http404
-    title, phrase, description = RESULT_RESETS[scope]
+    drawn_at = quiz.published_draw()
+    if drawn_at is None:
+        return HttpResponseForbidden("Очистка доступна после подтверждённой публикации в Telegram.")
+    title, phrase, description = ROUND_ACTIONS[scope]
+    if scope == "archive":
+        operation = partial(quiz.archive_round, drawn_at)
+        success = "Раунд сохранён в архиве."
+    else:
+        operation = partial(
+            quiz.reset_results, with_questions=scope == "all", expected_draw=drawn_at
+        )
+        success = "Раунд сохранён в архиве. Рабочие данные очищены."
     return confirm_action(
         request,
-        scope=f"reset_{scope}",
+        scope=f"reset_{scope}:{drawn_at.isoformat()}",
         title=title,
         phrase=phrase,
         description=description,
         section="maintenance",
         back="maintenance",
-        success="Данные очищены.",
-        operation=lambda: quiz.reset_results(with_questions=scope == "all"),
+        success=success,
+        operation=operation,
     )

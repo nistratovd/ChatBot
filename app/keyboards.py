@@ -9,12 +9,12 @@ from aiogram.types import (
 from app.models import AnswerOption
 
 
-def question_keyboard(options: list[AnswerOption]) -> InlineKeyboardMarkup:
+def question_keyboard(options: list[AnswerOption], attempt_id: int) -> InlineKeyboardMarkup:
     buttons = [
         [
             InlineKeyboardButton(
                 text=option.text,
-                callback_data=f"answer:{option.question_id}:{option.id}",
+                callback_data=f"answer:v2:{attempt_id}:{option.id}",
             )
         ]
         for option in options

@@ -9,3 +9,6 @@ GRANT UPDATE (chat_id, denied_message, welcome_message) ON quiz_access_settings 
 GRANT SELECT ON quiz_run_settings, quiz_draw_result TO :"web_role";
 GRANT UPDATE (active, starts_at, ends_at, automatic_draw, min_correct_percent, winner_count, announcement_template, publication_chat_id)
     ON quiz_run_settings TO :"web_role";
+GRANT UPDATE (completion_message, draw_requested) ON quiz_run_settings TO :"web_role";
+GRANT UPDATE (publication_chat_id, publication_state, next_publish_at) ON quiz_draw_result TO :"web_role";
+GRANT SELECT ON quiz_round_archive, quiz_round_archive_entries TO :"web_role";

@@ -96,7 +96,7 @@ class StaffAccess:
             return HttpResponseRedirect(settings.LOGIN_URL)
         if route != "logout":
             scope, limit = ("write", 30) if request.method == "POST" else ("read", 120)
-            if route == "export":
+            if route in {"export", "archive-export"}:
                 scope, limit = "export", 10
             if not take_request_slot(scope, str(request.user.pk), limit=limit, seconds=60):
                 audit("rate_limited", request, detail=scope)

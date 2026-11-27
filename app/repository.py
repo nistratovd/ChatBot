@@ -1,16 +1,14 @@
 import asyncio
-import json
-from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
 
 import asyncpg
 from aiogram.types import User
 
-from app.locks import QUIZ_EXCLUSIVE_LOCK, QUIZ_SHARED_LOCK
+from app.locks import QUIZ_SHARED_LOCK
 from app.models import AllowedUser, AnswerOption, Attempt, Question
 from app.quiz_access import AccessPolicy
-from app.quiz_run import PublicationInProgress, SavedAnswer, require_open_quiz
+from app.quiz_run import SavedAnswer, require_open_quiz
 
 
 class QuizRepository:
@@ -18,6 +16,11 @@ class QuizRepository:
 
     def __init__(self, pool: asyncpg.Pool) -> None:
         self.pool = pool
+
+    async def completion_message(self) -> str:
+        return await self.pool.fetchval(
+            "SELECT completion_message FROM quiz_run_settings WHERE singleton"
+        )
 
     async def access_policy(self, user_id: int) -> AccessPolicy:
         row = await self.pool.fetchrow(
@@ -229,7 +232,7 @@ class QuizRepository:
                     started_at,
                 )
             else:
-                row = await _refresh_unanswered_attempt_total(conn, row)
+                row = await _refresh_unanswered_attempt_total(conn, row, started_at)
             return _attempt_from_row(row)
 
     async def get_next_question(self, attempt_id: int) -> Question | None:
@@ -274,8 +277,8 @@ class QuizRepository:
         *,
         attempt_id: int,
         user: User,
-        question_id: int,
         option_id: int,
+        question_id: int | None = None,
     ) -> SavedAnswer | None:
         """Сохраняет ответ и завершает попытку в той же транзакции."""
 
@@ -310,8 +313,11 @@ class QuizRepository:
                 """,
                 attempt_id,
             )
-            if next_question_id != question_id:
+            if next_question_id is None or (
+                question_id is not None and question_id != next_question_id
+            ):
                 return None
+            question_id = next_question_id
 
             option = await conn.fetchrow(
                 """
@@ -410,6 +416,7 @@ async def _count_active_questions(conn: asyncpg.Connection) -> int:
 async def _refresh_unanswered_attempt_total(
     conn: asyncpg.Connection,
     row: asyncpg.Record,
+    started_at: datetime,
 ) -> asyncpg.Record:
     answered_count = await conn.fetchval(
         "SELECT COUNT(*) FROM user_answers WHERE attempt_id=$1",
@@ -425,12 +432,13 @@ async def _refresh_unanswered_attempt_total(
     refreshed = await conn.fetchrow(
         """
         UPDATE quiz_attempts
-        SET total_questions=$2
+        SET total_questions=$2, started_at=CASE WHEN total_questions=0 THEN $3 ELSE started_at END
         WHERE id=$1 AND completed_at IS NULL
         RETURNING id, telegram_user_id, completed_at, total_questions, correct_answers, is_all_correct
         """,
         row["id"],
         total_questions,
+        started_at,
     )
     return refreshed or row
 
@@ -444,108 +452,13 @@ async def apply_schema(pool: asyncpg.Pool, sql_path: Path | None = None) -> None
             Path("app/sql/002_telegram_access.sql"),
             Path("app/sql/003_quiz_schedule.sql"),
             Path("app/sql/004_draw_publication.sql"),
+            Path("app/sql/005_round_archive.sql"),
         )
     )
     async with pool.acquire() as conn, conn.transaction():
         for path in paths:
             schema_sql = await asyncio.to_thread(path.read_text, encoding="utf-8")
             await conn.execute(schema_sql)
-
-
-async def reset_database(pool: asyncpg.Pool, *, include_questions: bool = False) -> None:
-    """Очищает пользовательские данные, а при include_questions=True — всю схему квиза."""
-
-    if include_questions:
-        truncate_sql = """
-        TRUNCATE TABLE
-            bot_chat_messages,
-            successful_users,
-            user_answers,
-            quiz_attempts,
-            answer_options,
-            questions
-        RESTART IDENTITY CASCADE
-        """
-    else:
-        truncate_sql = """
-        TRUNCATE TABLE
-            bot_chat_messages,
-            successful_users,
-            user_answers,
-            quiz_attempts
-        RESTART IDENTITY CASCADE
-        """
-
-    async with pool.acquire() as conn, conn.transaction():
-        await conn.execute(QUIZ_EXCLUSIVE_LOCK)
-        if await conn.fetchval(
-            "SELECT EXISTS (SELECT 1 FROM quiz_draw_result WHERE publication_state='sending')"
-        ):
-            raise PublicationInProgress
-        await conn.execute(truncate_sql)
-        await conn.execute("DELETE FROM quiz_draw_result")
-        await conn.execute("UPDATE quiz_run_settings SET active=FALSE WHERE ends_at IS NOT NULL")
-
-
-async def seed_questions(pool: asyncpg.Pool, json_path: Path) -> None:
-    questions_json = await asyncio.to_thread(json_path.read_text, encoding="utf-8")
-    questions = json.loads(questions_json)
-    async with pool.acquire() as conn, conn.transaction():
-        await conn.execute(QUIZ_EXCLUSIVE_LOCK)
-        for question in questions:
-            question_id = await conn.fetchval(
-                """
-                INSERT INTO questions (sort_order, text, photo_url, photo_file_id)
-                VALUES ($1, $2, $3, $4)
-                ON CONFLICT (sort_order) DO UPDATE
-                SET text=EXCLUDED.text,
-                    photo_url=EXCLUDED.photo_url,
-                    photo_file_id=EXCLUDED.photo_file_id,
-                    is_active=TRUE
-                RETURNING id
-                """,
-                question["sort_order"],
-                question["text"],
-                question.get("photo_url"),
-                question.get("photo_file_id"),
-            )
-            await conn.execute("DELETE FROM answer_options WHERE question_id=$1", question_id)
-            await _insert_options(conn, question_id, question["options"])
-
-        await _refresh_empty_active_attempts_total(conn)
-
-
-async def _refresh_empty_active_attempts_total(conn: asyncpg.Connection) -> None:
-    total_questions = await _count_active_questions(conn)
-    await conn.execute(
-        """
-        UPDATE quiz_attempts
-        SET total_questions=$1
-        WHERE completed_at IS NULL
-          AND NOT EXISTS (
-              SELECT 1 FROM user_answers ua
-              WHERE ua.attempt_id=quiz_attempts.id
-          )
-        """,
-        total_questions,
-    )
-
-
-async def _insert_options(
-    conn: asyncpg.Connection,
-    question_id: int,
-    options: Iterable[dict[str, object]],
-) -> None:
-    await conn.executemany(
-        """
-        INSERT INTO answer_options (question_id, text, is_correct, sort_order)
-        VALUES ($1, $2, $3, $4)
-        """,
-        [
-            (question_id, option["text"], option["is_correct"], option.get("sort_order", index))
-            for index, option in enumerate(options, start=1)
-        ],
-    )
 
 
 def _question_from_row(row: asyncpg.Record) -> Question:

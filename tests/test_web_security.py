@@ -150,6 +150,13 @@ class PanelSecurity(WebTestCase):
     def test_destructive_confirmation_is_scoped_and_single_use(self):
         self.log_in()
         self.sql("INSERT INTO quiz_attempts (telegram_user_id,total_questions) VALUES (42,0)")
+        self.assertEqual(self.get("/maintenance/results/").status_code, 403)
+        self.create_draw_result("pending", None)
+        for state in ("draft", "pending", "sending", "failed", "uncertain", "published"):
+            self.sql("UPDATE quiz_draw_result SET publication_state=%s", (state,))
+            self.assertEqual(self.get("/maintenance/all/").status_code, 403)
+            self.assertEqual(self.post("/maintenance/results/", {}).status_code, 403)
+        self.sql("UPDATE quiz_draw_result SET telegram_message_id=123")
         token = self.get("/maintenance/results/").context["form"].initial["token"]
         self.assertEqual(self.sql("SELECT count(*) FROM quiz_attempts"), [(1,)])
         self.assertContains(
@@ -168,6 +175,7 @@ class PanelSecurity(WebTestCase):
             fetch_redirect_response=False,
         )
         self.sql("INSERT INTO quiz_attempts (telegram_user_id,total_questions) VALUES (43,0)")
+        self.create_draw_result()
         self.assertRedirects(
             self.post("/maintenance/results/", {"token": token, "confirmation": "РЕЗУЛЬТАТЫ"}),
             "/maintenance/results/",

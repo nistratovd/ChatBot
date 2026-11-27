@@ -11,7 +11,7 @@ print_header() {
   printf '\n=== Telegram Quiz Bot: меню консольных команд ===\n'
   printf 'Режим запуска: %s\n' "$RUN_MODE"
   if [[ "$RUN_MODE" == "local" && -n "$LOCAL_DATABASE_URL" ]]; then
-    printf 'DATABASE_URL: задан через --database-url\n'
+    printf 'DATABASE_URL: задан для сеанса\n'
   fi
   printf '\n'
 }
@@ -50,36 +50,9 @@ run_bot_command() {
   local module="$1"
   shift
   if [[ -n "$LOCAL_DATABASE_URL" ]]; then
-    python -m "$module" --database-url "$LOCAL_DATABASE_URL" "$@"
+    DATABASE_URL="$LOCAL_DATABASE_URL" python -m "$module" "$@"
   else
     python -m "$module" "$@"
-  fi
-}
-
-run_seed_command() {
-  local questions_path="$1"
-
-  if [[ "$RUN_MODE" == "docker" ]]; then
-    if [[ -f "$questions_path" ]]; then
-      local questions_dir=""
-      local questions_file=""
-      questions_dir="$(cd "$(dirname "$questions_path")" && pwd)"
-      questions_file="$(basename "$questions_path")"
-      docker compose run --rm \
-        -v "$questions_dir:/tmp/quiz-menu/questions:ro" \
-        bot python -m app.seed "/tmp/quiz-menu/questions/$questions_file"
-    else
-      printf 'Файл не найден на хосте: %s\n' "$questions_path" >&2
-      printf 'Если путь существует только внутри контейнера, запустите команду вручную: docker compose run --rm bot python -m app.seed "%s"\n' "$questions_path" >&2
-      return 1
-    fi
-    return
-  fi
-
-  if [[ -n "$LOCAL_DATABASE_URL" ]]; then
-    python -m app.seed --database-url "$LOCAL_DATABASE_URL" "$questions_path"
-  else
-    python -m app.seed "$questions_path"
   fi
 }
 
@@ -98,19 +71,14 @@ configure_mode() {
         ;;
       2)
         RUN_MODE="local"
-        read -r -p 'DATABASE_URL для локального запуска (Enter — взять из окружения или .env): ' LOCAL_DATABASE_URL
+        read -rs -p 'DATABASE_URL для локального запуска (Enter — взять из окружения или .env): ' LOCAL_DATABASE_URL
+        printf '\n'
         return
         ;;
       0) return ;;
       *) printf 'Неизвестный пункт меню.\n' >&2 ;;
     esac
   done
-}
-
-load_questions() {
-  local questions_path=""
-  questions_path="$(ask_required 'Укажите путь к JSON-файлу с вопросами: ')"
-  run_seed_command "$questions_path"
 }
 
 show_report() {
@@ -120,7 +88,7 @@ show_report() {
     print_header
     printf '1) Все попытки\n'
     printf '2) Все ответы\n'
-    printf '3) Победители\n'
+    printf '3) Участники без ошибок\n'
     printf '0) Назад\n'
     read -r -p 'Выберите отчёт: ' choice
     case "$choice" in
@@ -137,19 +105,6 @@ show_report() {
     format="csv"
   fi
   run_bot_command app.report "$report" --format "$format"
-}
-
-reset_database_menu() {
-  local args=("reset-db" "--yes")
-  if confirm_yes 'Удалить также вопросы и варианты ответов?'; then
-    args=("reset-db" "--with-questions" "--yes")
-  fi
-
-  if confirm_yes 'Подтвердите очистку базы квиза'; then
-    run_bot_command app.maintenance "${args[@]}"
-  else
-    printf 'Очистка отменена.\n'
-  fi
 }
 
 allow_users_menu() {
@@ -205,17 +160,13 @@ allow_users_menu() {
 main_menu() {
   while true; do
     print_header
-    printf '1) Загрузить вопросы из JSON\n'
     printf '2) Посмотреть отчёты\n'
-    printf '3) Очистить тестовые данные\n'
     printf '4) Управлять списком доступа\n'
     printf '5) Настроить режим запуска\n'
     printf '0) Выход\n'
     read -r -p 'Выберите команду: ' choice
     case "$choice" in
-      1) load_questions; pause ;;
       2) show_report; pause ;;
-      3) reset_database_menu; pause ;;
       4) allow_users_menu ;;
       5) configure_mode ;;
       0) printf 'Выход.\n'; exit 0 ;;

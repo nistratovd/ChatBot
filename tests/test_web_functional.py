@@ -1,3 +1,4 @@
+import json
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -106,6 +107,15 @@ class PanelWorkflow(WebTestCase):
         self.assertContains(self.get("/reports/answers/"), "Синтетический вопрос")
         self.assertContains(self.get("/reports/winners/"), "50123")
         self.assertIn("50123", self.get("/reports/winners/export/").content.decode("utf-8-sig"))
+        self.create_draw_result()
+        token = self.get("/maintenance/archive/").context["form"].initial["token"]
+        self.assertRedirects(
+            self.post("/maintenance/archive/", {"token": token, "confirmation": "АРХИВ"}),
+            "/maintenance/",
+            fetch_redirect_response=False,
+        )
+        archive_id = self.sql("SELECT id FROM quiz_round_archive")[0][0]
+        self.assertEqual(self.sql("SELECT count(*) FROM quiz_attempts"), [(1,)])
         token = self.get("/maintenance/results/").context["form"].initial["token"]
         self.assertRedirects(
             self.post("/maintenance/results/", {"token": token, "confirmation": "РЕЗУЛЬТАТЫ"}),
@@ -115,6 +125,42 @@ class PanelWorkflow(WebTestCase):
         self.assertEqual(self.sql("SELECT count(*) FROM questions"), [(1,)])
         self.assertEqual(self.sql("SELECT count(*) FROM quiz_attempts"), [(0,)])
         self.assertEqual(self.sql("SELECT count(*) FROM successful_users"), [(0,)])
+        self.assertEqual(self.sql("SELECT id FROM quiz_round_archive"), [(archive_id,)])
+        self.assertContains(self.get("/archives/"), str(archive_id))
+        snapshot = json.loads(b"".join(self.get(f"/archives/{archive_id}/").streaming_content))
+        self.assertEqual(snapshot["round"]["result"]["telegram_message_id"], 123)
+        self.assertEqual(
+            sorted(e["kind"] for e in snapshot["entries"]),
+            [
+                "answer",
+                "attempt",
+                "option",
+                "option",
+                "question",
+                "successful_user",
+            ],
+        )
+
+    def test_report_cursor_and_streaming_csv(self):
+        self.log_in()
+        self.sql("""
+            INSERT INTO quiz_attempts (telegram_user_id, started_at, total_questions)
+            SELECT n, NOW(), 1 FROM generate_series(1, 27) AS n
+        """)
+        first = self.get("/reports/attempts/")
+        before = first.context["next_cursor"]
+        self.assertEqual(len(first.context["rows"]), 25)
+        following = self.get("/reports/attempts/", data={"before": before})
+        self.assertEqual(len(following.context["rows"]), 2)
+        self.assertFalse(
+            set(map(tuple, first.context["rows"])) & set(map(tuple, following.context["rows"]))
+        )
+        self.assertEqual(self.get("/reports/answers/", data={"before": before}).status_code, 404)
+        export = self.get("/reports/attempts/export/?all=1")
+        self.assertTrue(export.streaming)
+        self.assertEqual(
+            len(b"".join(export.streaming_content).decode("utf-8-sig").splitlines()), 28
+        )
 
     def test_staff_enrollment_uses_private_file_and_revokes_old_device(self):
         with TemporaryDirectory() as private_dir:

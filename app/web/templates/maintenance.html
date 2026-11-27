@@ -1,12 +1,14 @@
 {% extends "base.html" %}
 {% block content %}
 <div class="heading"><div><h1>Обслуживание</h1><p>Очистка базы перед отдельным запуском квиза.</p></div></div>
+<a class="button" href="{% url 'archive-list' %}">Архив квизов</a>
 <section class="card editor maintenance">
   <span class="tile-icon amber" aria-hidden="true">!</span><h2>Удаление данных</h2>
-  {% if reset_enabled %}
-  <p>Перед удалением сохраните результаты, которые нужно оставить.</p>
+  {% if reset_enabled and publication_ready %}
+  <p>Публикация подтверждена. Перед очисткой панель сохранит раунд в архиве.</p>
+  <div class="action-row"><div><h3>Снимок раунда</h3><p>Сохранить архив и оставить рабочие данные.</p></div><a class="button" href="{% url 'reset' 'archive' %}">Архивировать раунд</a></div>
   <div class="action-row"><div><h3>Результаты</h3><p>Удалить попытки, ответы и победителей. Вопросы останутся.</p></div><a class="button danger-outline" href="{% url 'reset' 'results' %}">Очистить результаты</a></div>
   <div class="action-row"><div><h3>Вопросы и результаты</h3><p>Удалить также все вопросы и варианты ответов.</p></div><a class="button danger-outline" href="{% url 'reset' 'all' %}">Удалить вопросы и результаты</a></div>
-  {% else %}<p>Очистка данных выключена в настройках панели.</p>{% endif %}
+  {% elif reset_enabled %}<p>Архивирование и очистка станут доступны после подтверждённой публикации итогов в Telegram.</p>{% else %}<p>Очистка данных выключена в настройках панели.</p>{% endif %}
 </section>
 {% endblock %}

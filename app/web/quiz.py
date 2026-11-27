@@ -17,21 +17,43 @@ REPORT_QUERIES = {
                CASE WHEN a.completed_at IS NULL THEN 'В процессе' ELSE 'Завершена' END,
                (SELECT count(*) FROM user_answers WHERE attempt_id=a.id)::text
                    || ' / ' || a.total_questions::text,
-               a.correct_answers, a.started_at
-        FROM quiz_attempts a ORDER BY a.started_at DESC, a.id DESC
+               a.correct_answers, a.started_at, a.started_at, a.id
+        FROM quiz_attempts a
     """,
     "answers": """
-        SELECT a.telegram_user_id, q.text, o.text, a.is_correct, a.answered_at
-        FROM user_answers a
+        SELECT a.telegram_user_id, q.text, o.text, a.is_correct, a.answered_at, a.answered_at, a.id
+        FROM {source} a
         JOIN questions q ON q.id=a.question_id
         JOIN answer_options o ON o.id=a.option_id
-        ORDER BY a.answered_at DESC, a.id DESC
     """,
     "winners": """
-        SELECT telegram_user_id, completed_at FROM successful_users
-        ORDER BY completed_at DESC, telegram_user_id DESC
+        SELECT telegram_user_id, completed_at, completed_at, telegram_user_id FROM successful_users
     """,
 }
+
+
+REPORT_SORT = {
+    "attempts": ("a.started_at", "a.id"),
+    "answers": ("a.answered_at", "a.id"),
+    "winners": ("completed_at", "telegram_user_id"),
+}
+REPORT_EXPORT_LIMIT = 250_000
+
+
+def report_query(kind, before=None, *, paged=False):
+    by_time, by_id = REPORT_SORT[kind]
+    where = f" WHERE ({by_time}, {by_id}) < (%s, %s)" if before else ""
+    ordering = f" ORDER BY {by_time} DESC, {by_id} DESC"
+    query = REPORT_QUERIES[kind]
+    if kind == "answers":
+        if paged:
+            # Pick the page by its index before joining question and option text.
+            page = "WITH answer_page AS MATERIALIZED (SELECT a.* FROM user_answers a"
+            page += where + ordering + " LIMIT %s) "
+            return page + query.format(source="answer_page") + ordering
+        query = query.format(source="user_answers")
+    limit = " LIMIT %s" if paged else ""
+    return query + where + ordering + limit
 
 
 class ContentInUse(Exception):
@@ -69,8 +91,8 @@ def dashboard():
             FROM quiz_attempts
         """)
         questions, attempts, finished, winners, access_count, membership_enabled = db.fetchone()
-        db.execute(REPORT_QUERIES["attempts"] + " LIMIT 5")
-        latest = db.fetchall()
+        db.execute(report_query("attempts") + " LIMIT 5")
+        latest = [row[:-2] for row in db.fetchall()]
     return {
         "question_count": questions,
         "attempt_count": attempts,
@@ -83,16 +105,17 @@ def dashboard():
     }
 
 
-def report_rows(kind, page):
+def report_rows(kind, before=None):
     with cursor() as db:
-        db.execute(
-            REPORT_QUERIES[kind] + " LIMIT %s OFFSET %s", (PAGE_SIZE + 1, (page - 1) * PAGE_SIZE)
-        )
+        db.execute(report_query(kind, before, paged=True), (*(before or ()), PAGE_SIZE + 1))
         return db.fetchall()
 
 
-def export_rows(kind, page):
-    return report_rows(kind, page)[:PAGE_SIZE]
+def stream_report(kind):
+    with cursor() as db, db.connection.cursor(name="quiz_report") as stream:
+        stream.execute(report_query(kind) + " LIMIT %s", (REPORT_EXPORT_LIMIT,))
+        for row in stream:
+            yield row[:-2]
 
 
 def question_list(page):
@@ -137,6 +160,9 @@ def ensure_content_editable(db):
     db.execute("""
         SELECT EXISTS (SELECT 1 FROM quiz_attempts WHERE total_questions > 0 OR completed_at IS NOT NULL)
             OR EXISTS (SELECT 1 FROM user_answers)
+            OR EXISTS (SELECT 1 FROM quiz_draw_result)
+            OR EXISTS (SELECT 1 FROM quiz_run_settings
+                       WHERE draw_requested OR (active AND automatic_draw AND ends_at <= clock_timestamp()))
     """)
     if db.fetchone()[0]:
         raise ContentInUse
@@ -226,6 +252,7 @@ SCHEDULE_FIELDS = (
     "winner_count",
     "announcement_template",
     "publication_chat_id",
+    "completion_message",
 )
 
 
@@ -233,7 +260,8 @@ def quiz_schedule():
     with cursor() as db:
         db.execute("""
             SELECT active, starts_at, ends_at, automatic_draw, min_correct_percent,
-                   winner_count, announcement_template, publication_chat_id, CASE
+                   winner_count, announcement_template, publication_chat_id, completion_message, draw_requested, CASE
+                    WHEN draw_requested THEN 'ended'
                     WHEN NOT active THEN 'paused'
                     WHEN starts_at > clock_timestamp() THEN 'waiting'
                     WHEN ends_at <= clock_timestamp() THEN 'ended'
@@ -241,10 +269,11 @@ def quiz_schedule():
                    END
             FROM quiz_run_settings WHERE singleton
         """)
-        *fields, status = db.fetchone()
+        *fields, draw_requested, status = db.fetchone()
         db.execute("""
             SELECT r.eligible_count, jsonb_array_length(r.winners), r.announcement, r.min_correct_percent,
                    r.requested_count, r.publication_state, r.telegram_message_id, c.title, c.can_post_messages,
+                   r.publication_chat_id IS NOT NULL AND r.drawn_at < clock_timestamp() - interval '5 minutes',
                    ARRAY(SELECT (w.value->>'telegram_user_id')::bigint
                          FROM jsonb_array_elements(r.winners) AS w(value)
                          WHERE COALESCE(w.value->>'username', '') !~ '^[A-Za-z0-9_]{1,32}$')
@@ -261,10 +290,13 @@ def quiz_schedule():
         "message_id",
         "channel_title",
         "can_post",
+        "publication_overdue",
         "unnamed_ids",
     )
     result = dict(zip(result_fields, row, strict=True)) if row else None
-    return dict(zip(SCHEDULE_FIELDS, fields, strict=True)), status, result
+    current = dict(zip(SCHEDULE_FIELDS, fields, strict=True))
+    current["draw_requested"] = draw_requested
+    return current, status, result
 
 
 def publication_channels(selected):
@@ -288,15 +320,24 @@ def save_quiz_schedule(fields):
             """
             UPDATE quiz_run_settings
             SET active=%s, starts_at=%s, ends_at=%s, automatic_draw=%s, min_correct_percent=%s,
-                winner_count=%s, announcement_template=%s, publication_chat_id=%s
-            WHERE singleton
+                winner_count=%s, announcement_template=%s, publication_chat_id=%s, completion_message=%s
+            WHERE singleton AND NOT draw_requested
               AND NOT COALESCE(active AND automatic_draw AND ends_at <= clock_timestamp(), FALSE)
               AND NOT EXISTS (SELECT 1 FROM quiz_draw_result)
+              AND (NOT EXISTS (
+                       SELECT 1 FROM quiz_attempts a
+                       WHERE a.total_questions > 0 AND (starts_at IS NULL OR a.started_at >= starts_at)
+                   )
+                   OR ROW(starts_at, ends_at, automatic_draw, min_correct_percent, winner_count, announcement_template)
+                      IS NOT DISTINCT FROM ROW(%s::timestamptz, %s::timestamptz, %s::boolean,
+                                               %s::smallint, %s::smallint, %s::text))
               AND (%s::bigint IS NULL OR publication_chat_id=%s OR EXISTS (
                   SELECT 1 FROM quiz_telegram_chats WHERE chat_id=%s AND can_post_messages
               ))
         """,
-            tuple(fields[name] for name in SCHEDULE_FIELDS) + (channel, channel, channel),
+            tuple(fields[name] for name in SCHEDULE_FIELDS)
+            + tuple(fields[name] for name in SCHEDULE_FIELDS[1:7])
+            + (channel, channel, channel),
         )
         return db.rowcount == 1
 
@@ -417,18 +458,158 @@ def clear_access():
         db.execute("DELETE FROM quiz_allowed_users")
 
 
-def reset_results(*, with_questions):
+def request_draw():
+    with cursor(lock_quiz=True) as db:
+        db.execute("""
+            WITH timing AS (SELECT clock_timestamp() AS now)
+            UPDATE quiz_run_settings s
+            SET active=FALSE, draw_requested=TRUE,
+                starts_at=COALESCE(s.starts_at, (SELECT min(started_at) FROM quiz_attempts),
+                                   timing.now - interval '1 microsecond'),
+                ends_at=LEAST(s.ends_at, timing.now)
+            FROM timing
+            WHERE s.singleton AND NOT s.draw_requested
+              AND (s.starts_at IS NULL OR s.starts_at < timing.now)
+              AND NOT EXISTS (SELECT 1 FROM quiz_draw_result)
+              AND (s.starts_at IS NOT NULL OR EXISTS (SELECT 1 FROM quiz_attempts))
+        """)
+        return db.rowcount == 1
+
+
+def queue_draft_publication(chat_id):
     with cursor(lock_quiz=True) as db:
         db.execute(
-            "SELECT EXISTS (SELECT 1 FROM quiz_draw_result WHERE publication_state='sending')"
+            """
+            UPDATE quiz_draw_result r
+            SET publication_chat_id=c.chat_id, publication_state='pending', next_publish_at=NULL
+            FROM quiz_telegram_chats c
+            WHERE c.chat_id=%s AND c.chat_type='channel' AND c.can_post_messages
+              AND r.publication_state='draft' AND r.telegram_message_id IS NULL
+            """,
+            (chat_id,),
         )
-        if db.fetchone()[0]:
-            raise QuizBusy
+        return db.rowcount == 1
+
+
+def retry_publication():
+    with cursor(lock_quiz=True) as db:
+        db.execute("""
+            UPDATE quiz_draw_result SET publication_state='pending', next_publish_at=NULL
+            WHERE publication_state='failed' AND telegram_message_id IS NULL
+        """)
+        return db.rowcount == 1
+
+
+def archives(before=None):
+    with cursor() as db:
+        db.execute(
+            """
+            SELECT id, archived_at, drawn_at, result->>'telegram_message_id', result->>'eligible_count'
+            FROM quiz_round_archive WHERE (%s::uuid IS NULL OR (archived_at,id) <
+                  (SELECT archived_at,id FROM quiz_round_archive WHERE id=%s))
+            ORDER BY archived_at DESC, id DESC LIMIT %s
+        """,
+            (before, before, PAGE_SIZE + 1),
+        )
+        return db.fetchall()
+
+
+def archive_metadata(archive_id):
+    with cursor() as db:
+        db.execute(
+            """
+            SELECT jsonb_build_object('id', id, 'archived_at', archived_at, 'drawn_at', drawn_at,
+                'settings', settings, 'result', result)::text
+            FROM quiz_round_archive WHERE id=%s
+        """,
+            (archive_id,),
+        )
+        row = db.fetchone()
+        return row[0] if row else None
+
+
+def archive_entries(archive_id):
+    with cursor() as db, db.connection.cursor(name="quiz_archive_entries") as stream:
+        stream.execute(
+            """
+            SELECT jsonb_build_object('kind', kind, 'data', data)::text
+            FROM quiz_round_archive_entries WHERE archive_id=%s ORDER BY kind, entry_id
+        """,
+            (archive_id,),
+        )
+        for (entry,) in stream:
+            yield entry
+
+
+def published_draw():
+    with cursor() as db:
+        db.execute("""
+            SELECT drawn_at FROM quiz_draw_result
+            WHERE publication_state='published' AND publication_chat_id IS NOT NULL AND telegram_message_id > 0
+        """)
+        row = db.fetchone()
+        return row[0] if row else None
+
+
+class UnpublishedResult(Exception):
+    pass
+
+
+def store_archive(db, expected_draw):
+    db.execute(
+        """
+        INSERT INTO quiz_round_archive (drawn_at, settings, result)
+        SELECT r.drawn_at, to_jsonb(s), to_jsonb(r)
+        FROM quiz_draw_result r CROSS JOIN quiz_run_settings s
+        WHERE r.publication_state='published' AND r.publication_chat_id IS NOT NULL
+          AND r.telegram_message_id > 0 AND r.drawn_at=%s
+        ON CONFLICT (drawn_at) DO NOTHING
+        RETURNING id
+    """,
+        (expected_draw,),
+    )
+    archive = db.fetchone()
+    if archive is None:
+        db.execute(
+            """
+            SELECT 1 FROM quiz_round_archive a JOIN quiz_draw_result r USING (drawn_at)
+            WHERE r.publication_state='published' AND r.publication_chat_id IS NOT NULL
+              AND r.telegram_message_id > 0 AND r.drawn_at=%s
+            """,
+            (expected_draw,),
+        )
+        if db.fetchone() is None:
+            raise UnpublishedResult
+        return
+    db.execute(
+        """
+        INSERT INTO quiz_round_archive_entries (archive_id, kind, entry_id, data)
+        SELECT %s, entries.kind, entries.id, entries.data
+        FROM (
+            SELECT 'question' AS kind, id, to_jsonb(q) AS data FROM questions q
+            UNION ALL SELECT 'option', id, to_jsonb(o) FROM answer_options o
+            UNION ALL SELECT 'attempt', id, to_jsonb(a) FROM quiz_attempts a
+            UNION ALL SELECT 'answer', id, to_jsonb(a) FROM user_answers a
+            UNION ALL SELECT 'successful_user', telegram_user_id, to_jsonb(u) FROM successful_users u
+        ) entries
+    """,
+        (archive[0],),
+    )
+
+
+def archive_round(expected_draw):
+    with cursor(lock_quiz=True) as db:
+        store_archive(db, expected_draw)
+
+
+def reset_results(*, with_questions, expected_draw):
+    with cursor(lock_quiz=True) as db:
+        store_archive(db, expected_draw)
         db.execute("DELETE FROM bot_chat_messages")
         db.execute("DELETE FROM successful_users")
         db.execute("DELETE FROM user_answers")
         db.execute("DELETE FROM quiz_attempts")
         db.execute("DELETE FROM quiz_draw_result")
-        db.execute("UPDATE quiz_run_settings SET active=FALSE WHERE ends_at IS NOT NULL")
+        db.execute("UPDATE quiz_run_settings SET active=FALSE, draw_requested=FALSE")
         if with_questions:
             db.execute("DELETE FROM questions")

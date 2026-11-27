@@ -1,6 +1,8 @@
 bind = "127.0.0.1:8443"
 workers = 2
-timeout = 20
+worker_class = "gthread"
+threads = 2
+timeout = 30
 limit_request_line = 2048
 limit_request_fields = 40
 limit_request_field_size = 8190

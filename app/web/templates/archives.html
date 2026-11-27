@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="heading"><div><h1>Архив квизов</h1><p>Снимки опубликованных раундов с настройками, вопросами и ответами.</p></div></div>
+<section class="card editor">
+  {% for id, archived, drawn, message_id, eligible in rows %}
+  <div class="action-row"><div><h2>Розыгрыш {{ drawn|date:"d.m.Y H:i" }}</h2><p>Сообщение Telegram № {{ message_id }}. Кандидатов: {{ eligible }}.</p></div><a class="button" href="{% url 'archive-export' id %}">Скачать JSON</a></div>
+  {% empty %}<p>Архив пока пуст.</p>{% endfor %}
+  {% if next %}<a class="button" href="?before={{ next }}">Дальше</a>{% endif %}
+</section>
+{% endblock %}

@@ -1,0 +1,10 @@
+[Unit]
+Description=Remove expired QuizBot web sessions and rate counters
+
+[Service]
+Type=oneshot
+User=quizbot
+WorkingDirectory=/opt/ChatBot
+EnvironmentFile=/etc/quizbot/web-runtime.env
+ExecStart=/opt/ChatBot/.venv-web/bin/python /opt/ChatBot/manage.py clear_web_expired
+NoNewPrivileges=true

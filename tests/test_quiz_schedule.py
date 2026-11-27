@@ -1,14 +1,16 @@
 import asyncio
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import asyncpg
+from aiogram.enums import ChatMemberStatus, ChatType
 from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter
 from aiogram.methods import SendMessage
 from aiogram.types import User
 from django.db import connections
 
-from app.quiz_publication import publish_draw
+from app.quiz_publication import confirm_channel_publication, publish_draw
 from app.quiz_run import QuizClosed, draw_due_winners
 from app.repository import QuizRepository
 from tests.web_support import WebTestCase
@@ -194,6 +196,9 @@ class QuizScheduleTests(WebTestCase):
         self.create_draw_target()
         client = AsyncMock()
         client.send_message.return_value = SimpleNamespace(message_id=44)
+        client.get_chat_member.return_value = SimpleNamespace(
+            status=ChatMemberStatus.ADMINISTRATOR, can_post_messages=True
+        )
 
         async def flow():
             async with await self.open_pool() as pool:
@@ -203,8 +208,11 @@ class QuizScheduleTests(WebTestCase):
                 )
                 await publish_draw(pool, client)
                 client.send_message.assert_not_awaited()
-                await pool.execute(
-                    "UPDATE quiz_telegram_chats SET can_post_messages=TRUE WHERE chat_id=-10001"
+                client.get_chat_member.assert_awaited_once()
+                self.assertTrue(
+                    await pool.fetchval(
+                        "SELECT can_post_messages FROM quiz_telegram_chats WHERE chat_id=-10001"
+                    )
                 )
                 await asyncio.gather(*(publish_draw(pool, client) for _ in range(4)))
                 await publish_draw(pool, client)
@@ -254,11 +262,137 @@ class QuizScheduleTests(WebTestCase):
             [("uncertain", None)],
         )
 
+    def test_manually_close_and_queue_existing_draft(self):
+        self.log_in()
+        self.sql("""
+            INSERT INTO quiz_attempts (telegram_user_id, username, started_at, completed_at,
+                                       total_questions, correct_answers)
+            VALUES (21, 'manual_winner', NOW()-interval '2 minutes', NOW()-interval '1 minute', 10, 10)
+        """)
+        self.assertRedirects(self.post("/quiz/close/", {}), "/quiz/", fetch_redirect_response=False)
+        self.assertEqual(
+            self.sql("SELECT active, draw_requested FROM quiz_run_settings"), [(False, True)]
+        )
+
+        async def flow():
+            async with await self.open_pool() as pool:
+                self.assertTrue(await draw_due_winners(pool))
+                self.assertFalse(await draw_due_winners(pool))
+
+        asyncio.run(flow())
+        self.assertEqual(
+            self.sql("SELECT publication_state, eligible_count FROM quiz_draw_result"),
+            [("draft", 1)],
+        )
+        self.sql("""
+            INSERT INTO quiz_telegram_chats
+                (chat_id, title, chat_type, bot_status, event_date, update_id, can_post_messages)
+            VALUES (-1001, 'Итоги', 'channel', 'administrator', NOW(), 1, TRUE)
+        """)
+        self.post("/quiz/publish-draft/", {"channel": "-1002"})
+        self.assertEqual(self.sql("SELECT publication_state FROM quiz_draw_result"), [("draft",)])
+        self.post("/quiz/publish-draft/", {"channel": "-1001"})
+        self.assertEqual(
+            self.sql("SELECT publication_state, publication_chat_id FROM quiz_draw_result"),
+            [("pending", -1001)],
+        )
+
+    def test_uncertain_delivery_requires_matching_telegram_channel_post(self):
+        self.create_draw_result("uncertain", None)
+        self.log_in()
+        self.post("/quiz/retry-publication/", {})
+        self.assertEqual(
+            self.sql("SELECT publication_state FROM quiz_draw_result"), [("uncertain",)]
+        )
+
+        async def flow():
+            async with await self.open_pool() as pool:
+                repo = QuizRepository(pool)
+                sent_at = datetime.now(UTC)
+                post = SimpleNamespace(
+                    chat=SimpleNamespace(id=-100124, type=ChatType.CHANNEL),
+                    date=sent_at,
+                    text="Итог тестового раунда",
+                    message_id=4321,
+                )
+                await confirm_channel_publication(post, repo)
+                post.chat.id = -100123
+                post.date = sent_at - timedelta(hours=1)
+                await confirm_channel_publication(post, repo)
+                post.date = sent_at
+                post.text = "Другой текст"
+                await confirm_channel_publication(post, repo)
+                self.assertEqual(
+                    await pool.fetchval("SELECT publication_state FROM quiz_draw_result"),
+                    "uncertain",
+                )
+                post.text = "Итог тестового раунда"
+                await confirm_channel_publication(post, repo)
+
+        asyncio.run(flow())
+        self.assertEqual(
+            self.sql("SELECT publication_state, telegram_message_id FROM quiz_draw_result"),
+            [("published", 4321)],
+        )
+
+    def test_started_round_freezes_rules_but_can_be_paused(self):
+        self.log_in()
+        self.sql("""
+            UPDATE quiz_run_settings SET starts_at='2024-01-01T09:00Z', ends_at='2035-01-02T09:00Z';
+            INSERT INTO quiz_attempts (telegram_user_id,total_questions) VALUES (42,1)
+        """)
+        form = {
+            "starts_at": "2024-01-01T12:00",
+            "ends_at": "2035-01-02T12:00",
+            "min_correct_percent": 100,
+            "winner_count": 1,
+            "announcement_template": "Победители квиза:\n{winners}",
+            "completion_message": "Пример сообщения",
+        }
+        self.assertContains(self.post("/quiz/", {**form, "winner_count": 2}), "даты и правила")
+        self.assertRedirects(self.post("/quiz/", form), "/quiz/", fetch_redirect_response=False)
+        self.assertEqual(
+            self.sql("SELECT active, winner_count, completion_message FROM quiz_run_settings"),
+            [(False, 1, "Пример сообщения")],
+        )
+
+    def test_answer_for_previous_attempt_cannot_change_current_score(self):
+        actor = User(id=52, first_name="Тест", is_bot=False)
+
+        async def flow():
+            async with await self.open_pool() as pool:
+                repo = QuizRepository(pool)
+                question = await pool.fetchval(
+                    "INSERT INTO questions (sort_order,text) VALUES (1,'Тест') RETURNING id"
+                )
+                option = await pool.fetchval(
+                    "INSERT INTO answer_options (question_id,text,is_correct) VALUES ($1,'Да',true) RETURNING id",
+                    question,
+                )
+                first = await repo.get_or_create_active_attempt(actor)
+                await pool.execute("DELETE FROM quiz_attempts WHERE id=$1", first.id)
+                second = await repo.get_or_create_active_attempt(actor)
+                self.assertNotEqual(first.id, second.id)
+                self.assertIsNone(
+                    await repo.save_answer(attempt_id=first.id, user=actor, option_id=option)
+                )
+                self.assertEqual(await pool.fetchval("SELECT count(*) FROM user_answers"), 0)
+                saved = await repo.save_answer(attempt_id=second.id, user=actor, option_id=option)
+                self.assertTrue(saved.completed)
+                self.assertEqual(
+                    await pool.fetchval("SELECT correct_answers FROM quiz_attempts"), 1
+                )
+
+        asyncio.run(flow())
+
     def test_public_announcement_keeps_unnamed_winner_id_private(self):
         self.create_draw_target()
         self.sql("UPDATE quiz_attempts SET username=NULL, telegram_user_id=87654321")
         client = AsyncMock()
         client.send_message.return_value = SimpleNamespace(message_id=44)
+        client.get_chat_member.return_value = SimpleNamespace(
+            status=ChatMemberStatus.ADMINISTRATOR, can_post_messages=True
+        )
 
         async def flow():
             async with await self.open_pool() as pool:

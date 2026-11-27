@@ -30,6 +30,8 @@ class WebTestCase(TransactionTestCase):
             db.execute(
                 "UPDATE quiz_access_settings SET chat_id=NULL, denied_message='', welcome_message=''"
             )
+            db.execute("DELETE FROM quiz_round_archive_entries")
+            db.execute("DELETE FROM quiz_round_archive")
             db.execute("DELETE FROM quiz_draw_result")
             db.execute("DELETE FROM quiz_run_settings")
             db.execute("DELETE FROM quiz_telegram_chats")
@@ -73,6 +75,24 @@ class WebTestCase(TransactionTestCase):
         with connections["quiz"].cursor() as db:
             db.execute(query, params)
             return db.fetchall() if db.description else []
+
+    def create_draw_result(self, state="published", message_id=123):
+        self.sql("""
+            INSERT INTO quiz_telegram_chats
+                (chat_id, title, chat_type, bot_status, event_date, update_id, can_post_messages)
+            VALUES (-100123, 'Тестовый канал', 'channel', 'administrator', NOW(), 1, true)
+            ON CONFLICT DO NOTHING
+        """)
+        self.sql(
+            """
+            INSERT INTO quiz_draw_result
+                (starts_at, ends_at, min_correct_percent, requested_count, eligible_count, winners,
+                 announcement, publication_chat_id, publication_state, telegram_message_id)
+            VALUES (NOW() - interval '2 hours', NOW() - interval '1 hour', 100, 1, 0, '[]',
+                    'Итог тестового раунда', -100123, %s, %s)
+            """,
+            (state, message_id),
+        )
 
     def question_data(self, **kwargs):
         return {

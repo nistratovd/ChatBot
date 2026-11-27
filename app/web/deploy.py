@@ -166,6 +166,7 @@ def provision_quiz(connection, database, runtime):
         "002_telegram_access.sql",
         "003_quiz_schedule.sql",
         "004_draw_publication.sql",
+        "005_round_archive.sql",
     ):
         migration = ROOT / "app/sql" / filename
         connection.execute(migration.read_text(encoding="utf-8"))
@@ -176,8 +177,9 @@ def provision_quiz(connection, database, runtime):
     else:
         connection.execute(
             sql.SQL(
-                "REVOKE DELETE ON quiz_attempts, user_answers, successful_users, bot_chat_messages, quiz_draw_result FROM {}",
-            ).format(sql.Identifier(runtime["user"])),
+                "REVOKE DELETE ON quiz_attempts, user_answers, successful_users, bot_chat_messages, quiz_draw_result FROM {}; "
+                "REVOKE INSERT ON quiz_round_archive, quiz_round_archive_entries FROM {}",
+            ).format(sql.Identifier(runtime["user"]), sql.Identifier(runtime["user"])),
         )
 
 
@@ -249,6 +251,8 @@ def verify_runtime(auth, quiz):
                 "public.quiz_telegram_chats",
                 "public.quiz_run_settings",
                 "public.quiz_draw_result",
+                "public.quiz_round_archive",
+                "public.quiz_round_archive_entries",
             ),
         ),
     ]

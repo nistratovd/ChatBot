@@ -1,3 +1,4 @@
+import asyncio
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock
@@ -85,13 +86,27 @@ class TelegramAccessTests(IsolatedAsyncioTestCase):
             chat_id=self.policy.chat_id, user_id=17, request_timeout=8
         )
 
+    async def test_concurrent_checks_share_only_in_flight_api_requests(self):
+        async def telegram(**kwargs):
+            await asyncio.sleep(0)
+            return SimpleNamespace(status=ChatMemberStatus.MEMBER)
+
+        self.bot.get_chat_member.side_effect = telegram
+        results = await asyncio.gather(
+            *(denial_reason(self.bot, self.repo, 17, self.policy) for _ in range(100))
+        )
+        self.assertEqual(results, [None] * 100)
+        self.bot.get_chat_member.assert_awaited_once()
+        self.assertIsNone(await denial_reason(self.bot, self.repo, 17, self.policy))
+        self.assertEqual(self.bot.get_chat_member.await_count, 2)
+
     async def test_answer_cannot_bypass_a_failed_membership_check(self):
         self.bot.get_chat_member.return_value = SimpleNamespace(status=ChatMemberStatus.KICKED)
         callback = AsyncMock()
         callback.bot = self.bot
         callback.from_user = SimpleNamespace(id=17)
         callback.message = self.message()
-        callback.data = "answer:1:1"
+        callback.data = "answer:v2:1:1"
         await process_answer(callback, self.repo)
         self.repo.save_answer.assert_not_awaited()
         self.assertEqual(callback.message.answer.await_args.args[0], "Нужно вступить &lt;сюда&gt;")

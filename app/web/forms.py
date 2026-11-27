@@ -146,6 +146,13 @@ class QuizScheduleForm(forms.Form):
         help_text="Вставьте {winners} для списка победителей. Также доступны {count}, {threshold} и {eligible_count}.",
     )
 
+    completion_message = forms.CharField(
+        label="Сообщение участнику после прохождения",
+        required=False,
+        max_length=1000,
+        widget=forms.Textarea(attrs={"rows": 3}),
+    )
+
     publication_chat_id = forms.ChoiceField(
         label="Канал для публикации итогов",
         required=False,
@@ -166,6 +173,12 @@ class QuizScheduleForm(forms.Form):
                 for chat_id, title, can_post in channels
             ),
         ]
+
+    def clean_completion_message(self):
+        return (
+            self.cleaned_data["completion_message"]
+            or "Вы ответили на все вопросы. Спасибо за участие!"
+        )
 
     def clean_announcement_template(self):
         template = self.cleaned_data["announcement_template"]
@@ -231,6 +244,14 @@ class TelegramAccessForm(forms.Form):
                 if status == "administrator" or chat_id == selected
             ),
         ]
+
+
+class DraftPublicationForm(forms.Form):
+    channel = forms.ChoiceField(label="Канал для публикации")
+
+    def __init__(self, *args, channels, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["channel"].choices = [(chat_id, title) for chat_id, title, _ in channels]
 
 
 class ConfirmationForm(forms.Form):

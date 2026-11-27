@@ -14,13 +14,14 @@ from app.quiz_publication import publish_draw
 logger = logging.getLogger(__name__)
 
 WINDOW_SQL = """
-    SELECT active, starts_at, ends_at, clock_timestamp() AS checked_at
+    SELECT active AND NOT EXISTS (SELECT 1 FROM quiz_draw_result) AS active,
+           starts_at, ends_at, clock_timestamp() AS checked_at
     FROM quiz_run_settings WHERE singleton
 """
 DRAW_DUE = """
     SELECT starts_at, ends_at, min_correct_percent, winner_count, announcement_template, publication_chat_id
     FROM quiz_run_settings
-    WHERE singleton AND active AND automatic_draw AND ends_at <= clock_timestamp()
+    WHERE singleton AND (draw_requested OR (active AND automatic_draw AND ends_at <= clock_timestamp()))
       AND NOT EXISTS (SELECT 1 FROM quiz_draw_result)
 """
 
@@ -29,10 +30,6 @@ DRAW_DUE = """
 class SavedAnswer:
     is_correct: bool
     completed: bool
-
-
-class PublicationInProgress(Exception):
-    pass
 
 
 class QuizClosed(Exception):

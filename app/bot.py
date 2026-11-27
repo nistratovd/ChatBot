@@ -28,6 +28,7 @@ from app.keyboards import (
     restart_keyboard,
 )
 from app.models import AnswerOption, Question
+from app.quiz_publication import confirm_channel_publication
 from app.quiz_run import QuizClosed, run_automatic_draws
 from app.repository import QuizRepository, apply_schema
 from app.security import escape_html_text
@@ -36,6 +37,7 @@ from app.telegram_access import denial_reason, record_bot_membership
 router = Router(name="quiz")
 router.message.filter(F.chat.type == ChatType.PRIVATE)
 router.my_chat_member.register(record_bot_membership)
+router.channel_post.register(confirm_channel_publication)
 logger = logging.getLogger(__name__)
 
 BOT_COMMANDS = [BotCommand(command="start", description="Перезапуск")]
@@ -61,9 +63,8 @@ async def start_quiz(message: Message, repo: QuizRepository) -> None:
         await send_access_notice(message, repo, message.from_user.id, str(exc))
         return
     if attempt is None:
-        sent = await message.answer_photo(
-            photo="https://lassie.ru/upload/konkurs/images/ups.png?v",
-            caption="Упс... Как говорил Джейсон Стетхем: «В одну и ту же реку нельзя войти дважды, а этот квиз можно пройти лишь однажды»",
+        sent = await message.answer(
+            "Вы уже завершили этот квиз.",
             reply_markup=restart_keyboard(),
             protect_content=True,
         )
@@ -130,9 +131,7 @@ async def remember_bot_message(repo: QuizRepository, message: Message, user_id: 
 @router.message(Command("help"))
 async def help_command(message: Message, repo: QuizRepository) -> None:
     sent = await message.answer(
-        "Команды:\n"
-        "/start — начать или продолжить опрос\n"
-        "/help — показать подсказку",
+        "Команды:\n/start — начать или продолжить опрос\n/help — показать подсказку",
         reply_markup=await restart_keyboard_if_idle(message, repo),
         protect_content=True,
     )
@@ -140,7 +139,7 @@ async def help_command(message: Message, repo: QuizRepository) -> None:
         await remember_bot_message(repo, sent, message.from_user.id)
 
 
-@router.callback_query(F.data.startswith("answer:"))
+@router.callback_query(F.data.startswith("answer:v2:"))
 async def process_answer(callback: CallbackQuery, repo: QuizRepository) -> None:
     if (
         callback.message is None
@@ -152,9 +151,11 @@ async def process_answer(callback: CallbackQuery, repo: QuizRepository) -> None:
         return
 
     try:
-        _, question_id_raw, option_id_raw = callback.data.split(":", maxsplit=2)
-        question_id = int(question_id_raw)
+        _, _, attempt_id_raw, option_id_raw = callback.data.split(":", maxsplit=3)
+        attempt_id = int(attempt_id_raw)
         option_id = int(option_id_raw)
+        if not (0 < attempt_id < 2**63 and 0 < option_id < 2**63):
+            raise ValueError
     except ValueError:
         await callback.answer("Некорректный ответ", show_alert=True)
         return
@@ -168,22 +169,9 @@ async def process_answer(callback: CallbackQuery, repo: QuizRepository) -> None:
     await repo.sync_allowed_user_profile(callback.from_user)
 
     try:
-        attempt = await repo.get_or_create_active_attempt(callback.from_user)
-    except QuizClosed as exc:
-        await callback.answer(str(exc), show_alert=True)
-        return
-    if attempt is None:
-        await callback.answer(
-            "Упс... Как говорил Джейсон Стетхем: «В одну и ту же реку нельзя войти дважды, а этот квиз можно пройти лишь однажды»",
-            show_alert=True,
-        )
-        return
-
-    try:
         saved = await repo.save_answer(
-            attempt_id=attempt.id,
+            attempt_id=attempt_id,
             user=callback.from_user,
-            question_id=question_id,
             option_id=option_id,
         )
     except QuizClosed as exc:
@@ -198,14 +186,19 @@ async def process_answer(callback: CallbackQuery, repo: QuizRepository) -> None:
 
     if saved.completed:
         sent = await callback.message.answer(
-            "Ты ответил на все вопросы, молодчина! Подведём итоги совсем скоро. Следи за обновлениями в BetBoom Inside 😏",
+            escape_html_text(await repo.completion_message()),
             reply_markup=restart_keyboard(),
             protect_content=True,
         )
         await remember_bot_message(repo, sent, callback.from_user.id)
         return
 
-    await send_next_question(callback.message, repo, attempt.id, user_id=callback.from_user.id)
+    await send_next_question(callback.message, repo, attempt_id, user_id=callback.from_user.id)
+
+
+@router.callback_query(F.data.startswith("answer:"))
+async def expired_answer(callback: CallbackQuery) -> None:
+    await callback.answer("Кнопка устарела. Нажмите /start, чтобы продолжить.", show_alert=True)
 
 
 async def remove_answered_question(message: Message, repo: QuizRepository) -> None:
@@ -220,6 +213,11 @@ async def remove_answered_question(message: Message, repo: QuizRepository) -> No
 @router.message(F.text == RESTART_BUTTON_TEXT)
 async def restart_button(message: Message, repo: QuizRepository) -> None:
     await start_quiz(message, repo)
+
+
+@router.message(F.chat.type == "private", F.forward_origin.type == "channel")
+async def forwarded_channel_post(message: Message, repo: QuizRepository) -> None:
+    await confirm_channel_publication(message, repo)
 
 
 @router.message()
@@ -256,7 +254,7 @@ async def send_next_question(
     question = await repo.get_next_question(attempt_id)
     if question is None:
         sent = await message.answer(
-            "Ты ответил на все вопросы, молодчина! Подведём итоги совсем скоро. Следи за обновлениями в BetBoom Inside 😏",
+            escape_html_text(await repo.completion_message()),
             reply_markup=restart_keyboard(),
             protect_content=True,
         )
@@ -276,7 +274,9 @@ async def send_next_question(
             await remember_bot_message(repo, sent, user_id)
         return
 
-    await _send_question(message, question, options, repo, user_id, intro_text=intro_text)
+    await _send_question(
+        message, question, options, repo, user_id, attempt_id, intro_text=intro_text
+    )
 
 
 async def hide_restart_keyboard_for_active_quiz(
@@ -302,6 +302,7 @@ async def _send_question(
     options: list[AnswerOption],
     repo: QuizRepository,
     user_id: int | None,
+    attempt_id: int,
     intro_text: str | None = None,
 ) -> None:
     if question.display_number is None:
@@ -312,7 +313,7 @@ async def _send_question(
     if intro_text:
         text = f"{escape_html_text(intro_text)}\n\n{text}"
 
-    keyboard = question_keyboard(options)
+    keyboard = question_keyboard(options, attempt_id)
     photo = question.photo_file_id or question.photo_url
     if not photo:
         sent = await message.answer(text, reply_markup=keyboard, protect_content=True)
@@ -363,7 +364,9 @@ async def main() -> None:
         loop.add_signal_handler(sig, stop_event.set)
 
     polling_task = asyncio.create_task(
-        dispatcher.start_polling(bot, allowed_updates=dispatcher.resolve_used_update_types())
+        dispatcher.start_polling(
+            bot, allowed_updates=dispatcher.resolve_used_update_types(), tasks_concurrency_limit=64
+        )
     )
     stop_task = asyncio.create_task(stop_event.wait())
     draw_task = asyncio.create_task(run_automatic_draws(pool, bot))

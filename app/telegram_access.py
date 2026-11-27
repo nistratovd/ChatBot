@@ -1,3 +1,4 @@
+import asyncio
 import logging
 
 from aiogram import Bot
@@ -16,6 +17,7 @@ from app.repository import QuizRepository
 MEMBERS = {ChatMemberStatus.CREATOR, ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.MEMBER}
 QUIZ_CHAT_TYPES = {ChatType.CHANNEL, ChatType.GROUP, ChatType.SUPERGROUP}
 logger = logging.getLogger(__name__)
+_membership_checks: dict[tuple[Bot, int, int], asyncio.Task] = {}
 
 
 def is_member(member: ChatMember) -> bool:
@@ -49,6 +51,24 @@ async def record_bot_membership(
     )
 
 
+async def shared_membership_check(bot: Bot, chat_id: int, user_id: int):
+    key = (bot, chat_id, user_id)
+    task = _membership_checks.get(key)
+    if task is None:
+        task = asyncio.create_task(
+            bot.get_chat_member(chat_id=chat_id, user_id=user_id, request_timeout=8)
+        )
+        _membership_checks[key] = task
+
+        def finished(completed):
+            _membership_checks.pop(key, None)
+            if not completed.cancelled():
+                completed.exception()
+
+        task.add_done_callback(finished)
+    return await asyncio.shield(task)
+
+
 async def denial_reason(
     bot: Bot, repo: QuizRepository, user_id: int, policy: AccessPolicy
 ) -> str | None:
@@ -59,9 +79,7 @@ async def denial_reason(
     if not policy.bot_is_admin:
         return MEMBERSHIP_UNAVAILABLE
     try:
-        member = await bot.get_chat_member(
-            chat_id=policy.chat_id, user_id=user_id, request_timeout=8
-        )
+        member = await shared_membership_check(bot, policy.chat_id, user_id)
         present = is_member(member)
     except TelegramBadRequest as exc:
         if exc.message.removeprefix("Bad Request: ").casefold() not in {
@@ -71,7 +89,7 @@ async def denial_reason(
             logger.warning("Telegram membership check rejected by API")
             return MEMBERSHIP_UNAVAILABLE
         present = False
-    except TelegramAPIError:
+    except (TelegramAPIError, OSError, TimeoutError):
         logger.warning("Telegram membership check is temporarily unavailable")
         return MEMBERSHIP_UNAVAILABLE
 
