@@ -9,6 +9,10 @@ MEMBERSHIP_UNAVAILABLE = (
 )
 
 
+class AccessPolicyChanged(Exception):
+    pass
+
+
 @dataclass(frozen=True, slots=True)
 class AccessPolicy:
     allowed_by_list: bool

@@ -92,6 +92,7 @@ REPORT_SORT = {
     "winners": ("completed_at", "telegram_user_id"),
 }
 REPORT_EXPORT_LIMIT = 250_000
+MAINTENANCE_STATEMENT_TIMEOUT = "120s"
 
 
 def report_query(kind, before=None, *, paged=False):
@@ -123,9 +124,9 @@ class QuizBusy(Exception):
 
 
 @contextmanager
-def cursor(*, lock_quiz=False):
+def cursor(*, lock_quiz=False, statement_timeout="5s"):
     with transaction.atomic(using="quiz"), connections["quiz"].cursor() as db:
-        db.execute("SET LOCAL statement_timeout = '5s'")
+        db.execute("SELECT set_config('statement_timeout', %s, true)", (statement_timeout,))
         db.execute("SET LOCAL lock_timeout = '1s'")
         if lock_quiz:
             db.execute(QUIZ_TRY_EXCLUSIVE_LOCK)
@@ -376,7 +377,7 @@ def publication_channels(selected):
         return db.fetchall()
 
 
-def save_quiz_schedule(fields):
+def save_quiz_schedule(fields, *, expected_revision):
     channel = int(fields["publication_chat_id"]) if fields["publication_chat_id"] else None
     fields = {**fields, "publication_chat_id": channel}
     with cursor(lock_quiz=True) as db:
@@ -385,7 +386,7 @@ def save_quiz_schedule(fields):
             UPDATE quiz_run_settings
             SET revision=gen_random_uuid(), active=%s, starts_at=%s, ends_at=%s, automatic_draw=%s, min_correct_percent=%s,
                 winner_count=%s, announcement_template=%s, publication_chat_id=%s, completion_message=%s
-            WHERE singleton AND NOT draw_requested
+            WHERE singleton AND revision::text=%s AND NOT draw_requested
               AND NOT COALESCE(active AND automatic_draw AND ends_at <= clock_timestamp(), FALSE)
               AND NOT EXISTS (SELECT 1 FROM quiz_draw_result)
               AND (NOT EXISTS (
@@ -400,6 +401,7 @@ def save_quiz_schedule(fields):
               ))
         """,
             tuple(fields[name] for name in SCHEDULE_FIELDS)
+            + (expected_revision,)
             + tuple(fields[name] for name in SCHEDULE_FIELDS[1:7])
             + (channel, channel, channel),
         )
@@ -439,7 +441,7 @@ def membership_enabled():
 
 def save_telegram_access(fields):
     selected = int(fields["chat_id"]) if fields["chat_id"] else None
-    with cursor() as db:
+    with cursor(lock_quiz=True) as db:
         db.execute(
             """
             UPDATE quiz_access_settings SET pending_chat_id=NULL, chat_id=%s, denied_message=%s, welcome_message=%s
@@ -493,7 +495,7 @@ def get_access(user_id):
 
 def save_access(fields, *, original_id=None):
     values = tuple(fields[name] or None for name in ("username", "first_name", "last_name", "note"))
-    with cursor() as db:
+    with cursor(lock_quiz=True) as db:
         if original_id is None:
             db.execute(
                 """
@@ -514,7 +516,7 @@ def save_access(fields, *, original_id=None):
 
 
 def remove_access(user_id):
-    with cursor() as db:
+    with cursor(lock_quiz=True) as db:
         db.execute("LOCK TABLE quiz_allowed_users IN SHARE ROW EXCLUSIVE MODE NOWAIT")
         db.execute("SELECT count(*) FROM (SELECT 1 FROM quiz_allowed_users LIMIT 2) AS remaining")
         if db.fetchone()[0] <= 1:
@@ -524,7 +526,7 @@ def remove_access(user_id):
 
 
 def clear_access():
-    with cursor() as db:
+    with cursor(lock_quiz=True) as db:
         db.execute("DELETE FROM quiz_allowed_users")
 
 
@@ -677,12 +679,12 @@ def store_archive(db, expected_draw):
 
 
 def archive_round(expected_draw):
-    with cursor(lock_quiz=True) as db:
+    with cursor(lock_quiz=True, statement_timeout=MAINTENANCE_STATEMENT_TIMEOUT) as db:
         store_archive(db, expected_draw)
 
 
 def reset_results(*, with_questions, expected_draw):
-    with cursor(lock_quiz=True) as db:
+    with cursor(lock_quiz=True, statement_timeout=MAINTENANCE_STATEMENT_TIMEOUT) as db:
         store_archive(db, expected_draw)
         db.execute("DELETE FROM bot_chat_messages")
         db.execute("DELETE FROM successful_users")

@@ -30,6 +30,7 @@ from app.keyboards import (
     restart_keyboard,
 )
 from app.models import AnswerOption, Question
+from app.quiz_access import MEMBERSHIP_UNAVAILABLE, AccessPolicyChanged
 from app.quiz_publication import confirm_channel_publication
 from app.quiz_run import QuizClosed, run_automatic_draws
 from app.repository import QuizRepository, apply_schema
@@ -60,7 +61,10 @@ async def start_quiz(message: Message, repo: QuizRepository) -> None:
     await repo.sync_allowed_user_profile(message.from_user)
 
     try:
-        attempt = await repo.get_or_create_active_attempt(message.from_user)
+        attempt = await repo.get_or_create_active_attempt(message.from_user, verified_policy=policy)
+    except AccessPolicyChanged:
+        await send_access_notice(message, repo, message.from_user.id, MEMBERSHIP_UNAVAILABLE)
+        return
     except QuizClosed as exc:
         await send_access_notice(message, repo, message.from_user.id, str(exc))
         return
@@ -175,7 +179,14 @@ async def process_answer(callback: CallbackQuery, repo: QuizRepository) -> None:
             attempt_id=attempt_id,
             user=callback.from_user,
             option_id=option_id,
+            verified_policy=policy,
         )
+    except AccessPolicyChanged:
+        await callback.answer()
+        await send_access_notice(
+            callback.message, repo, callback.from_user.id, MEMBERSHIP_UNAVAILABLE
+        )
+        return
     except QuizClosed as exc:
         await callback.answer(str(exc), show_alert=True)
         return

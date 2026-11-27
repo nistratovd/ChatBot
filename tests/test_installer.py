@@ -32,7 +32,13 @@ class InstallerTests(TestCase):
             patch.object(install, "ensure_docker"),
             patch.object(install, "setup_web") as web,
         ):
-            args = SimpleNamespace(build_ca=None, skip_quiz_settings=False)
+            args = SimpleNamespace(
+                build_ca=None,
+                skip_quiz_settings=False,
+                membership_chat=None,
+                starts_at=None,
+                ends_at=None,
+            )
             install.install(args, "operator")
             install.install(args, "operator")
             options.assert_called_once()
@@ -84,6 +90,15 @@ class InstallerTests(TestCase):
             probe.return_value.returncode = 0
             install.verify_bot(command)
             self.assertEqual(probe.call_count, 16)
+
+    def test_revised_options_replace_only_the_requested_values(self):
+        config = {
+            "web": {"WEB_BIND": "127.0.0.1:8443"},
+            "quiz": ["--membership-chat", "-100111", "--threshold", "90"],
+        }
+        args = SimpleNamespace(membership_chat="-100222", starts_at=None, ends_at=None)
+        self.assertTrue(install.revise_quiz_options(args, config))
+        self.assertEqual(config["quiz"], ["--membership-chat", "-100222", "--threshold", "90"])
 
     def test_cached_token_survives_outage_but_rotation_requires_validation(self):
         config = {}
@@ -164,7 +179,13 @@ class InstallerTests(TestCase):
             patch.object(install, "verify_web"),
             patch.object(install, "verify_bot"),
         ):
-            args = SimpleNamespace(build_ca=None, skip_quiz_settings=False)
+            args = SimpleNamespace(
+                build_ca=None,
+                skip_quiz_settings=False,
+                membership_chat=None,
+                starts_at=None,
+                ends_at=None,
+            )
             state = Path(folder) / "installer.json"
             with self.assertRaises(install.InstallError):
                 install.install(args, "operator")
@@ -189,6 +210,29 @@ class InstallerTests(TestCase):
 
 
 class InitialQuizTests(WebTestCase):
+    def test_expired_schedule_keeps_quiz_closed_and_can_be_replaced(self):
+        self.sql("UPDATE quiz_access_settings SET pending_schedule=TRUE")
+        now = datetime.now(UTC)
+        with self.assertRaisesMessage(CommandError, "Период квиза истёк"):
+            call_command(
+                "configure_initial_quiz",
+                "--starts-at",
+                (now - timedelta(hours=2)).isoformat(),
+                "--ends-at",
+                (now - timedelta(hours=1)).isoformat(),
+            )
+        self.assertEqual(self.sql("SELECT pending_schedule FROM quiz_access_settings"), [(True,)])
+        self.assertEqual(self.sql("SELECT automatic_draw FROM quiz_run_settings"), [(False,)])
+        call_command(
+            "configure_initial_quiz",
+            "--starts-at",
+            (now + timedelta(hours=1)).isoformat(),
+            "--ends-at",
+            (now + timedelta(hours=2)).isoformat(),
+            stdout=StringIO(),
+        )
+        self.assertEqual(self.sql("SELECT pending_schedule FROM quiz_access_settings"), [(False,)])
+
     def test_initial_settings_apply_atomically_after_chat_permissions_are_present(self):
         self.sql("""
             INSERT INTO quiz_telegram_chats

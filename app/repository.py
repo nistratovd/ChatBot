@@ -1,13 +1,14 @@
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 
 import asyncpg
 from aiogram.types import User
 
-from app.locks import QUIZ_SHARED_LOCK
+from app.locks import QUIZ_EXCLUSIVE_LOCK, QUIZ_SHARED_LOCK
 from app.models import AllowedUser, AnswerOption, Attempt, Question
-from app.quiz_access import AccessPolicy
+from app.quiz_access import AccessPolicy, AccessPolicyChanged
 from app.quiz_run import SavedAnswer, require_open_quiz
 
 
@@ -22,8 +23,9 @@ class QuizRepository:
             "SELECT completion_message FROM quiz_run_settings WHERE singleton"
         )
 
-    async def access_policy(self, user_id: int) -> AccessPolicy:
-        row = await self.pool.fetchrow(
+    async def access_policy(self, user_id: int, *, connection=None) -> AccessPolicy:
+        reader = self.pool if connection is None else connection
+        row = await reader.fetchrow(
             """
             SELECT NOT EXISTS (SELECT 1 FROM quiz_allowed_users)
                        OR EXISTS (SELECT 1 FROM quiz_allowed_users WHERE telegram_user_id=$1),
@@ -38,6 +40,16 @@ class QuizRepository:
         )
         return AccessPolicy(*row)
 
+    async def require_current_access(self, conn, user_id: int, expected: AccessPolicy | None):
+        if expected is not None and await self.access_policy(user_id, connection=conn) != expected:
+            raise AccessPolicyChanged
+
+    @asynccontextmanager
+    async def access_write(self):
+        async with self.pool.acquire() as conn, conn.transaction():
+            await conn.execute(QUIZ_EXCLUSIVE_LOCK)
+            yield conn
+
     async def record_telegram_chat(
         self,
         *,
@@ -49,24 +61,25 @@ class QuizRepository:
         event_date: datetime,
         update_id: int,
     ) -> None:
-        await self.pool.execute(
-            """
-            INSERT INTO quiz_telegram_chats (chat_id, title, chat_type, bot_status, event_date, update_id, can_post_messages)
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
-            ON CONFLICT (chat_id) DO UPDATE SET title=EXCLUDED.title, chat_type=EXCLUDED.chat_type,
-                bot_status=EXCLUDED.bot_status, event_date=EXCLUDED.event_date, update_id=EXCLUDED.update_id,
-                can_post_messages=EXCLUDED.can_post_messages
-            WHERE (quiz_telegram_chats.event_date, quiz_telegram_chats.update_id)
-                < (EXCLUDED.event_date, EXCLUDED.update_id)
-            """,
-            chat_id,
-            title,
-            chat_type,
-            status,
-            event_date,
-            update_id,
-            can_post_messages,
-        )
+        async with self.access_write() as conn:
+            await conn.execute(
+                """
+                INSERT INTO quiz_telegram_chats (chat_id, title, chat_type, bot_status, event_date, update_id, can_post_messages)
+                VALUES ($1, $2, $3, $4, $5, $6, $7)
+                ON CONFLICT (chat_id) DO UPDATE SET title=EXCLUDED.title, chat_type=EXCLUDED.chat_type,
+                    bot_status=EXCLUDED.bot_status, event_date=EXCLUDED.event_date, update_id=EXCLUDED.update_id,
+                    can_post_messages=EXCLUDED.can_post_messages
+                WHERE (quiz_telegram_chats.event_date, quiz_telegram_chats.update_id)
+                    < (EXCLUDED.event_date, EXCLUDED.update_id)
+                """,
+                chat_id,
+                title,
+                chat_type,
+                status,
+                event_date,
+                update_id,
+                can_post_messages,
+            )
 
     async def sync_allowed_user_profile(self, user: User) -> None:
         await self.pool.execute(
@@ -90,32 +103,34 @@ class QuizRepository:
         last_name: str | None = None,
         note: str | None = None,
     ) -> AllowedUser:
-        row = await self.pool.fetchrow(
-            """
-            INSERT INTO quiz_allowed_users (telegram_user_id, username, first_name, last_name, note)
-            VALUES ($1, $2, $3, $4, $5)
-            ON CONFLICT (telegram_user_id) DO UPDATE
-            SET username=EXCLUDED.username,
-                first_name=EXCLUDED.first_name,
-                last_name=EXCLUDED.last_name,
-                note=EXCLUDED.note,
-                updated_at=NOW()
-            RETURNING telegram_user_id, username, first_name, last_name, note, created_at, updated_at
-            """,
-            user_id,
-            username,
-            first_name,
-            last_name,
-            note,
-        )
-        return _allowed_user_from_row(row)
+        async with self.access_write() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO quiz_allowed_users (telegram_user_id, username, first_name, last_name, note)
+                VALUES ($1, $2, $3, $4, $5)
+                ON CONFLICT (telegram_user_id) DO UPDATE
+                SET username=EXCLUDED.username,
+                    first_name=EXCLUDED.first_name,
+                    last_name=EXCLUDED.last_name,
+                    note=EXCLUDED.note,
+                    updated_at=NOW()
+                RETURNING telegram_user_id, username, first_name, last_name, note, created_at, updated_at
+                """,
+                user_id,
+                username,
+                first_name,
+                last_name,
+                note,
+            )
+            return _allowed_user_from_row(row)
 
     async def remove_allowed_user(self, user_id: int) -> bool:
-        result = await self.pool.execute(
-            "DELETE FROM quiz_allowed_users WHERE telegram_user_id=$1",
-            user_id,
-        )
-        return result == "DELETE 1"
+        async with self.access_write() as conn:
+            result = await conn.execute(
+                "DELETE FROM quiz_allowed_users WHERE telegram_user_id=$1",
+                user_id,
+            )
+            return result == "DELETE 1"
 
     async def list_allowed_users(self) -> list[AllowedUser]:
         rows = await self.pool.fetch(
@@ -128,8 +143,9 @@ class QuizRepository:
         return [_allowed_user_from_row(row) for row in rows]
 
     async def clear_allowed_users(self) -> int:
-        result = await self.pool.execute("DELETE FROM quiz_allowed_users")
-        return int(result.split()[-1])
+        async with self.access_write() as conn:
+            result = await conn.execute("DELETE FROM quiz_allowed_users")
+            return int(result.split()[-1])
 
     async def remember_bot_message(
         self,
@@ -195,11 +211,14 @@ class QuizRepository:
             user_id,
         )
 
-    async def get_or_create_active_attempt(self, user: User) -> Attempt | None:
+    async def get_or_create_active_attempt(
+        self, user: User, *, verified_policy: AccessPolicy | None = None
+    ) -> Attempt | None:
         async with self.pool.acquire() as conn, conn.transaction():
             await conn.execute(QUIZ_SHARED_LOCK)
             await conn.execute("SELECT pg_advisory_xact_lock($1)", user.id)
             started_at = await require_open_quiz(conn)
+            await self.require_current_access(conn, user.id, verified_policy)
             if await conn.fetchval(
                 "SELECT EXISTS (SELECT 1 FROM quiz_attempts WHERE telegram_user_id=$1 AND completed_at IS NOT NULL)",
                 user.id,
@@ -280,6 +299,7 @@ class QuizRepository:
         user: User,
         option_id: int,
         question_id: int | None = None,
+        verified_policy: AccessPolicy | None = None,
     ) -> SavedAnswer | None:
         """Сохраняет ответ и завершает попытку в той же транзакции."""
 
@@ -287,6 +307,7 @@ class QuizRepository:
             await conn.execute(QUIZ_SHARED_LOCK)
             await conn.execute("SELECT pg_advisory_xact_lock($1)", user.id)
             answered_at = await require_open_quiz(conn)
+            await self.require_current_access(conn, user.id, verified_policy)
             active_attempt = await conn.fetchval(
                 """
                 SELECT EXISTS(

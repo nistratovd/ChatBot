@@ -65,15 +65,17 @@ class TelegramAccessPanelTests(WebTestCase):
         chat = {"id": -10001, "type": "channel", "title": "Тестовый канал"}
 
         async def dispatch():
-            conn = await asyncpg.connect(
+            pool = await asyncpg.create_pool(
                 host=db["HOST"] or None,
                 port=int(db["PORT"] or 5432),
                 database=db["NAME"],
                 user=db["USER"],
                 password=db["PASSWORD"],
+                min_size=1,
+                max_size=2,
             )
             try:
-                dispatcher = Dispatcher(repo=QuizRepository(conn))
+                dispatcher = Dispatcher(repo=QuizRepository(pool))
                 dispatcher.include_router(router)
                 async with Bot("123456:synthetic_test_only") as bot:
                     for update_id, old, new in [
@@ -114,7 +116,7 @@ class TelegramAccessPanelTests(WebTestCase):
                     )
                     await dispatcher.feed_update(bot, group_start)
             finally:
-                await conn.close()
+                await pool.close()
 
         run(dispatch())
         self.assertEqual(

@@ -614,11 +614,13 @@ def prepare_quiz_gate(command, target, pending_schedule, skip):
         "quiz_bot",
         "-f",
         "-",
-        stdin=migration
+        stdin="SELECT pg_advisory_xact_lock(75182, 1);\n"
+        + migration
         + """
             UPDATE public.quiz_access_settings
             SET pending_chat_id=CASE
-                    WHEN :'target'::bigint <> 0 AND chat_id IS DISTINCT FROM :'target'::bigint
+                    WHEN :'target'::bigint <> 0
+                     AND (pending_chat_id IS NOT NULL OR chat_id IS DISTINCT FROM :'target'::bigint)
                     THEN :'target'::bigint ELSE pending_chat_id END,
                 pending_schedule=CASE WHEN :'has_schedule'::boolean THEN NOT :'skip_schedule'::boolean
                                       ELSE pending_schedule END
@@ -649,6 +651,23 @@ def verify_bot(command):
     )
 
 
+def revise_quiz_options(args, config):
+    overrides = {
+        "--membership-chat": args.membership_chat,
+        "--starts-at": args.starts_at,
+        "--ends-at": args.ends_at,
+    }
+    if not any(overrides.values()):
+        return False
+    if not config["web"]:
+        raise InstallError("Для настройки квиза нужна установленная веб-панель.")
+    options = config["quiz"]
+    settings = dict(zip(options[::2], options[1::2], strict=True))
+    settings.update((flag, value) for flag, value in overrides.items() if value is not None)
+    config["quiz"] = [value for item in settings.items() for value in item]
+    return True
+
+
 def install(args, account):
     state = CONFIG / "installer.json"
     run("sudo", "-v")
@@ -659,11 +678,12 @@ def install(args, account):
         print("Использую сохранённые настройки установки.")
         previous_digest = config.get("verified_token_sha256")
         password = bot_credentials(config)
-        if config.get("verified_token_sha256") != previous_digest:
+        revised = revise_quiz_options(args, config)
+        if revised or config.get("verified_token_sha256") != previous_digest:
             store_state(state, config)
     else:
-        if args.skip_quiz_settings:
-            raise InstallError("--skip-quiz-settings доступен после первого запуска.")
+        if args.skip_quiz_settings or args.membership_chat or args.starts_at:
+            raise InstallError("Изменение отложенных настроек доступно после первого запуска.")
         if not sys.stdin.isatty():
             raise InstallError("Первый запуск выполните в терминале.")
         config = choose_options()
@@ -747,7 +767,24 @@ def main():
         action="store_true",
         help="Отбросить ещё не применённые настройки квиза. Уже сохранённые настройки сохраняются.",
     )
+    parser.add_argument("--membership-chat", help="Новый Telegram ID чата для проверки членства.")
+    parser.add_argument("--starts-at", help="Новое начало квиза в ISO 8601 со смещением.")
+    parser.add_argument("--ends-at", help="Новое окончание квиза в ISO 8601 со смещением.")
     args = parser.parse_args()
+    if args.skip_quiz_settings and any(
+        value is not None for value in (args.membership_chat, args.starts_at, args.ends_at)
+    ):
+        parser.error("--skip-quiz-settings нельзя сочетать с заменой настроек.")
+    if args.membership_chat is not None and not chat_id(args.membership_chat):
+        parser.error("--membership-chat требует отрицательный числовой ID чата.")
+    if (args.starts_at is not None or args.ends_at is not None) and (
+        not args.starts_at
+        or not args.ends_at
+        or not future_date(args.starts_at)
+        or not future_date(args.ends_at)
+        or datetime.fromisoformat(args.ends_at) <= datetime.fromisoformat(args.starts_at)
+    ):
+        parser.error("Укажите будущие --starts-at и --ends-at по порядку и со смещением.")
     os.umask(0o077)
     try:
         account = verify_platform()

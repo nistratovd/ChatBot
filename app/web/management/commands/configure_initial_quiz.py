@@ -1,5 +1,4 @@
 from django.core.management.base import BaseCommand, CommandError
-from django.db import transaction
 
 from app.web import quiz
 from app.web.forms import QuizScheduleForm, TelegramAccessForm
@@ -21,7 +20,7 @@ class Command(BaseCommand):
         publication = options["publication_channel"]
         membership = options["membership_chat"]
         try:
-            with transaction.atomic(using="quiz"):
+            with quiz.cursor(lock_quiz=True) as db:
                 if schedule_requested or publication is not None:
                     current, _, _ = quiz.quiz_schedule()
                     fields = {key: current[key] for key in quiz.SCHEDULE_FIELDS}
@@ -44,13 +43,16 @@ class Command(BaseCommand):
                         raise CommandError(
                             "Проверьте расписание, критерии и право бота публиковать в канале."
                         )
+                    ends_at = form.cleaned_data["ends_at"]
                     saved = all(
                         str(current[key] or "") == value
                         if key == "publication_chat_id"
                         else current[key] == value
                         for key, value in form.cleaned_data.items()
                     )
-                    if not saved and not quiz.save_quiz_schedule(form.cleaned_data):
+                    if not saved and not quiz.save_quiz_schedule(
+                        form.cleaned_data, expected_revision=current["revision"]
+                    ):
                         raise CommandError("Текущий раунд уже начался или права бота изменились.")
                 if membership is not None:
                     settings, chats = quiz.telegram_access_settings()
@@ -64,6 +66,14 @@ class Command(BaseCommand):
                             "Бот должен быть администратором выбранного канала или группы."
                         )
                 if schedule_requested:
+                    db.execute(
+                        "SELECT %s::timestamptz > clock_timestamp()",
+                        (ends_at,),
+                    )
+                    if not db.fetchone()[0]:
+                        raise CommandError(
+                            "Период квиза истёк. Укажите новые даты через --starts-at и --ends-at."
+                        )
                     quiz.finish_initial_schedule()
         except quiz.QuizBusy as exc:
             raise CommandError("Квиз занят. Повторите запуск установки позже.") from exc

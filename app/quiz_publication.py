@@ -15,7 +15,7 @@ from aiogram.exceptions import (
 )
 from aiogram.types import LinkPreviewOptions, Message, MessageOriginChannel
 
-from app.locks import QUIZ_TRY_EXCLUSIVE_LOCK
+from app.locks import QUIZ_EXCLUSIVE_LOCK, QUIZ_TRY_EXCLUSIVE_LOCK
 
 logger = logging.getLogger(__name__)
 
@@ -49,15 +49,17 @@ async def refresh_channel_rights(pool: asyncpg.Pool, bot: Bot) -> None:
     if member.status == ChatMemberStatus.CREATOR or (
         member.status == ChatMemberStatus.ADMINISTRATOR and bool(member.can_post_messages)
     ):
-        await pool.execute(
-            """
-            UPDATE quiz_telegram_chats SET bot_status='administrator', can_post_messages=TRUE
-            WHERE chat_id=$1 AND event_date=$2 AND update_id=$3 AND chat_type='channel'
-        """,
-            chat_id,
-            event_date,
-            update_id,
-        )
+        async with pool.acquire() as conn, conn.transaction():
+            await conn.execute(QUIZ_EXCLUSIVE_LOCK)
+            await conn.execute(
+                """
+                UPDATE quiz_telegram_chats SET bot_status='administrator', can_post_messages=TRUE
+                WHERE chat_id=$1 AND event_date=$2 AND update_id=$3 AND chat_type='channel'
+            """,
+                chat_id,
+                event_date,
+                update_id,
+            )
 
 
 async def confirm_channel_publication(message: Message, repo) -> None:

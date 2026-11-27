@@ -406,9 +406,15 @@ def quiz_schedule(request):
     if request.method == "POST":
         if locked:
             return HttpResponseForbidden("Настройки завершённого розыгрыша зафиксированы.")
+        if request.POST.get("revision") != current["revision"]:
+            return HttpResponse(
+                "Настройки квиза изменились. Обновите страницу и повторите действие.", status=409
+            )
         if form.is_valid():
             try:
-                saved = quiz.save_quiz_schedule(form.cleaned_data)
+                saved = quiz.save_quiz_schedule(
+                    form.cleaned_data, expected_revision=current["revision"]
+                )
             except (DatabaseError, quiz.QuizBusy):
                 audit("quiz_schedule_save_failed", request)
                 form.add_error(None, "Не удалось сохранить настройки. Попробуйте ещё раз.")
@@ -459,7 +465,7 @@ def telegram_access(request):
     if request.method == "POST" and form.is_valid():
         try:
             saved = quiz.save_telegram_access(form.cleaned_data)
-        except DatabaseError:
+        except (DatabaseError, quiz.QuizBusy):
             audit("telegram_access_save_failed", request)
             form.add_error(None, "Не удалось сохранить настройки. Попробуйте ещё раз.")
         else:
@@ -499,7 +505,7 @@ def access_editor(request, user_id=None):
                 raise Http404
         except IntegrityError:
             form.add_error("user_id", "Пользователь уже в списке.")
-        except DatabaseError as exc:
+        except (DatabaseError, quiz.QuizBusy) as exc:
             save_error(form, exc)
         else:
             audit("access_saved", request, detail="edit" if user_id else "new")
@@ -542,6 +548,9 @@ def confirm_action(
             return redirect(back)
         except (DatabaseError, quiz.QuizBusy, quiz.ContentInUse) as exc:
             audit("operation_failed", request, detail=section)
+            if section == "maintenance" and getattr(exc.__cause__, "sqlstate", None) == "57014":
+                messages.error(request, "Превышено время обработки раунда. Изменения отменены.")
+                return redirect(back)
             messages.error(
                 request,
                 "Данные сейчас используются. Повторите действие позже."

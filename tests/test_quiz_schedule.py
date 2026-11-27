@@ -10,6 +10,7 @@ from aiogram.methods import SendMessage
 from aiogram.types import User
 from django.db import connections
 
+from app.quiz_access import AccessPolicyChanged
 from app.quiz_publication import confirm_channel_publication, publish_draw
 from app.quiz_run import QuizClosed, draw_due_winners
 from app.repository import QuizRepository
@@ -39,6 +40,7 @@ class QuizScheduleTests(WebTestCase):
         self.assertRedirects(self.get(url), "/login/", fetch_redirect_response=False)
         self.log_in()
         fields = {
+            "revision": self.get(url).context["current"]["revision"],
             "active": "on",
             "automatic_draw": "on",
             "starts_at": "2035-01-01T12:00",
@@ -63,6 +65,7 @@ class QuizScheduleTests(WebTestCase):
         self.assertContains(response, "Сократите шаблон")
         self.assertRedirects(self.post(url, fields), url, fetch_redirect_response=False)
         self.assertContains(self.get(url), "Ожидает начала")
+        self.assertEqual(self.post(url, {**fields, "winner_count": "3"}).status_code, 409)
         self.assertEqual(
             self.sql("SELECT min_correct_percent, winner_count FROM quiz_run_settings"), [(90, 2)]
         )
@@ -184,6 +187,7 @@ class QuizScheduleTests(WebTestCase):
         self.assertNotContains(response, "Без публикации")
         self.assertNotContains(response, "Обсуждение")
         data = {
+            "revision": response.context["current"]["revision"],
             "active": "on",
             "min_correct_percent": "90",
             "winner_count": "1",
@@ -410,6 +414,7 @@ class QuizScheduleTests(WebTestCase):
         """)
         self.assertContains(self.get("/quiz/"), 'value="2024-01-01T12:00:30.123"')
         form = {
+            "revision": self.get("/quiz/").context["current"]["revision"],
             "starts_at": "2024-01-01T12:00:30.123",
             "ends_at": "2035-01-02T12:00:45",
             "min_correct_percent": 100,
@@ -427,6 +432,25 @@ class QuizScheduleTests(WebTestCase):
             self.sql("SELECT starts_at FROM quiz_run_settings"),
             [(datetime(2024, 1, 1, 9, 0, 30, 123456, tzinfo=UTC),)],
         )
+
+    def test_bot_writes_use_current_access_policy(self):
+        actor = User(id=54, first_name="Тест", is_bot=False)
+
+        async def flow():
+            async with await self.open_pool() as pool:
+                repo = QuizRepository(pool)
+                policy = await repo.access_policy(actor.id)
+                attempt = await repo.get_or_create_active_attempt(actor, verified_policy=policy)
+                await repo.add_allowed_user(user_id=55)
+                with self.assertRaises(AccessPolicyChanged):
+                    await repo.get_or_create_active_attempt(actor, verified_policy=policy)
+                with self.assertRaises(AccessPolicyChanged):
+                    await repo.save_answer(
+                        attempt_id=attempt.id, user=actor, option_id=1, verified_policy=policy
+                    )
+                self.assertEqual(await pool.fetchval("SELECT count(*) FROM user_answers"), 0)
+
+        asyncio.run(flow())
 
     def test_answer_for_previous_attempt_cannot_change_current_score(self):
         actor = User(id=52, first_name="Тест", is_bot=False)
