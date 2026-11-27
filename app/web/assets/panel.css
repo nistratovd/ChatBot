@@ -152,6 +152,11 @@ td:last-child, th:last-child { min-width: 115px; }
 .editor { max-width: 780px; padding: clamp(17px, 3vw, 27px); }
 .editor:not(.card) { padding: 0; }
 .editor > .actions { margin-top: 19px; }
+.access-lookup { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; max-width: none; margin-bottom: 15px; }
+.access-lookup .field { flex: 0 1 245px; margin: 0; }
+.access-lookup > .actions { margin-top: 0; }
+.report-table { min-width: 820px; }
+.report-table td { min-width: 80px; }
 .editor > p, .editor-card > p { margin-bottom: 15px; }
 .editor-card { padding: clamp(17px, 3vw, 27px); }
 .editor-card > h2 { margin-bottom: 10px; }

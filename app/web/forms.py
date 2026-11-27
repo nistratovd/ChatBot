@@ -104,6 +104,16 @@ OptionSet = forms.formset_factory(
 )
 
 
+class AccessLookupForm(forms.Form):
+    user_id = forms.IntegerField(
+        label="Telegram ID",
+        required=False,
+        min_value=1,
+        max_value=2**63 - 1,
+        widget=forms.TextInput(attrs={"inputmode": "numeric"}),
+    )
+
+
 class AccessForm(forms.Form):
     user_id = forms.IntegerField(
         label="Telegram ID",

@@ -30,6 +30,7 @@ from app.web import quiz
 from app.web.forms import (
     MAX_OPTIONS,
     AccessForm,
+    AccessLookupForm,
     ConfirmationForm,
     DraftPublicationForm,
     ImportForm,
@@ -370,6 +371,11 @@ def question_import(request):
 
 @require_GET
 def access(request):
+    form = AccessLookupForm(request.GET or None)
+    if form.is_valid() and form.cleaned_data["user_id"] is not None:
+        page = {"rows": quiz.access_list(1, user_id=form.cleaned_data["user_id"]), "filtered": True}
+    else:
+        page = page_context(request, quiz.access_list)
     return render(
         request,
         "access.html",
@@ -377,7 +383,8 @@ def access(request):
             "title": "Доступ",
             "section": "access",
             "membership_enabled": quiz.membership_enabled(),
-            **page_context(request, quiz.access_list),
+            "lookup": form,
+            **page,
         },
     )
 
@@ -516,7 +523,10 @@ def confirm_action(
                 if section != "access":
                     raise Http404
                 messages.error(
-                    request, "Последнего участника можно удалить через «Открыть доступ всем»."
+                    request,
+                    "Последнего участника можно удалить через «Очистить список»."
+                    if quiz.membership_enabled()
+                    else "Последнего участника можно удалить через «Открыть доступ всем».",
                 )
                 return redirect(back)
         except quiz.UnpublishedResult:

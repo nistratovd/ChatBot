@@ -1,3 +1,4 @@
+import csv
 import json
 from io import StringIO
 from pathlib import Path
@@ -85,6 +86,65 @@ class PanelWorkflow(WebTestCase):
             fetch_redirect_response=False,
         )
         self.assertEqual(self.sql("SELECT telegram_user_id FROM quiz_allowed_users"), [])
+
+    def test_find_and_remove_participant_from_access_list(self):
+        self.log_in()
+        self.sql("""
+            INSERT INTO quiz_allowed_users (telegram_user_id, username)
+            SELECT n, 'fixture_' || n FROM generate_series(1, 30) AS n
+        """)
+        self.assertNotContains(self.get("/access/"), "@fixture_30")
+        filtered = self.get("/access/", data={"user_id": "30"})
+        self.assertContains(filtered, "@fixture_30")
+        self.assertNotContains(filtered, "@fixture_29")
+        self.assertContains(filtered, 'href="/access/30/remove/"')
+        self.assertContains(
+            self.get("/access/", data={"user_id": "31"}), "Участник с таким Telegram ID не найден"
+        )
+        invalid = self.get("/access/", data={"user_id": "9223372036854775808"})
+        self.assertIn("user_id", invalid.context["lookup"].errors)
+        token = self.get("/access/30/remove/").context["form"].initial["token"]
+        self.assertRedirects(
+            self.post("/access/30/remove/", {"token": token, "confirmation": "УБРАТЬ"}),
+            "/access/",
+            fetch_redirect_response=False,
+        )
+        self.assertEqual(self.sql("SELECT count(*) FROM quiz_allowed_users"), [(29,)])
+
+    def test_web_reports_include_participant_attempt_and_answer_details(self):
+        self.log_in()
+        self.post("/questions/new/", self.question_data(sort_order=7))
+        self.sql("""
+            INSERT INTO quiz_attempts (id, telegram_user_id, username, first_name, last_name,
+                                       completed_at, total_questions, correct_answers, is_all_correct)
+            VALUES (81, 50123, 'example_nick', '<Участник>', '=1+1', NOW(), 1, 1, true);
+            INSERT INTO user_answers (attempt_id, telegram_user_id, question_id, option_id, is_correct)
+            VALUES (81, 50123, 1, 1, true);
+            INSERT INTO successful_users (telegram_user_id, attempt_id, username, first_name, last_name)
+            VALUES (50123, 81, 'example_nick', '<Участник>', '=1+1')
+        """)
+        for kind in ("attempts", "answers", "winners"):
+            with self.subTest(report=kind):
+                url = f"/reports/{kind}/"
+                response = self.get(url)
+                self.assertContains(response, "example_nick")
+                self.assertContains(response, "&lt;Участник&gt;")
+                self.assertContains(response, "ID попытки")
+                page_csv = self.get(f"{url}export/")
+                full_csv = self.get(f"{url}export/?all=1")
+                data = page_csv.content.decode("utf-8-sig")
+                self.assertEqual(data, b"".join(full_csv.streaming_content).decode("utf-8-sig"))
+                record = next(csv.DictReader(StringIO(data)))
+                self.assertEqual(record["ID попытки"], "81")
+                self.assertEqual(record["Фамилия"], "'=1+1")
+                if kind == "attempts":
+                    self.assertEqual(record["Ответов дано"], "1")
+                    self.assertEqual(record["Всего вопросов"], "1")
+                    self.assertTrue(record["Завершение"])
+                elif kind == "answers":
+                    self.assertEqual(record["Порядок вопроса"], "7")
+                    self.assertContains(response, "<td>Да</td>", html=True)
+                    self.assertEqual(record["Верно"], "да")
 
     @override_settings(WEB_ALLOW_RESET=True)
     def test_reports_and_reset_keep_questions(self):

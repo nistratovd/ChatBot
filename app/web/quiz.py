@@ -7,27 +7,81 @@ from app.locks import QUIZ_TRY_EXCLUSIVE_LOCK
 PAGE_SIZE = 25
 
 REPORTS = {
-    "attempts": ("Попытки", ("ID Telegram", "Статус", "Ответы", "Правильные", "Начало")),
-    "answers": ("Ответы", ("ID Telegram", "Вопрос", "Ответ", "Верно", "Дата")),
-    "winners": ("Без ошибок", ("ID Telegram", "Дата завершения")),
+    "attempts": (
+        "Попытки",
+        (
+            "ID Telegram",
+            "Статус",
+            "Ответов дано",
+            "Всего вопросов",
+            "Правильные",
+            "Начало",
+            "ID попытки",
+            "Ник Telegram",
+            "Имя",
+            "Фамилия",
+            "Завершение",
+            "Все ответы верны",
+        ),
+    ),
+    "answers": (
+        "Ответы",
+        (
+            "ID Telegram",
+            "Вопрос",
+            "Ответ",
+            "Верно",
+            "Дата",
+            "ID попытки",
+            "Ник Telegram",
+            "Имя",
+            "Фамилия",
+            "Порядок вопроса",
+        ),
+    ),
+    "winners": (
+        "Без ошибок",
+        (
+            "ID Telegram",
+            "Дата завершения",
+            "ID попытки",
+            "Ник Telegram",
+            "Имя",
+            "Фамилия",
+        ),
+    ),
 }
+ATTEMPT_STATUS = "CASE WHEN a.completed_at IS NULL THEN 'В процессе' ELSE 'Завершена' END"
+ATTEMPT_ANSWER_COUNT = "(SELECT count(*) FROM user_answers WHERE attempt_id=a.id)"
+
+DASHBOARD_ATTEMPTS = f"""
+    SELECT a.telegram_user_id, {ATTEMPT_STATUS},
+           {ATTEMPT_ANSWER_COUNT}::text || ' / ' || a.total_questions::text,
+           a.correct_answers, a.started_at
+    FROM quiz_attempts a ORDER BY a.started_at DESC, a.id DESC LIMIT 5
+"""
+
 REPORT_QUERIES = {
-    "attempts": """
-        SELECT a.telegram_user_id,
-               CASE WHEN a.completed_at IS NULL THEN 'В процессе' ELSE 'Завершена' END,
-               (SELECT count(*) FROM user_answers WHERE attempt_id=a.id)::text
-                   || ' / ' || a.total_questions::text,
-               a.correct_answers, a.started_at, a.started_at, a.id
+    "attempts": f"""
+        SELECT a.telegram_user_id, {ATTEMPT_STATUS}, {ATTEMPT_ANSWER_COUNT},
+               a.total_questions, a.correct_answers, a.started_at, a.id,
+               a.username, a.first_name, a.last_name,
+               a.completed_at, a.is_all_correct, a.started_at, a.id
         FROM quiz_attempts a
     """,
     "answers": """
-        SELECT a.telegram_user_id, q.text, o.text, a.is_correct, a.answered_at, a.answered_at, a.id
+        SELECT a.telegram_user_id, q.text, o.text, a.is_correct, a.answered_at,
+               a.attempt_id, attempt.username, attempt.first_name, attempt.last_name,
+               q.sort_order, a.answered_at, a.id
         FROM {source} a
+        JOIN quiz_attempts attempt ON attempt.id=a.attempt_id
         JOIN questions q ON q.id=a.question_id
         JOIN answer_options o ON o.id=a.option_id
     """,
     "winners": """
-        SELECT telegram_user_id, completed_at, completed_at, telegram_user_id FROM successful_users
+        SELECT telegram_user_id, completed_at, attempt_id, username, first_name, last_name,
+               completed_at, telegram_user_id
+        FROM successful_users
     """,
 }
 
@@ -91,8 +145,8 @@ def dashboard():
             FROM quiz_attempts
         """)
         questions, attempts, finished, winners, access_count, membership_enabled = db.fetchone()
-        db.execute(report_query("attempts") + " LIMIT 5")
-        latest = [row[:-2] for row in db.fetchall()]
+        db.execute(DASHBOARD_ATTEMPTS)
+        latest = db.fetchall()
     return {
         "question_count": questions,
         "attempt_count": attempts,
@@ -392,14 +446,15 @@ def save_telegram_access(fields):
         return db.rowcount == 1
 
 
-def access_list(page):
+def access_list(page, *, user_id=None):
     with cursor() as db:
         db.execute(
             """
             SELECT telegram_user_id, username, first_name, last_name, note FROM quiz_allowed_users
+            WHERE (%s::bigint IS NULL OR telegram_user_id=%s)
             ORDER BY telegram_user_id LIMIT %s OFFSET %s
         """,
-            (PAGE_SIZE + 1, (page - 1) * PAGE_SIZE),
+            (user_id, user_id, PAGE_SIZE + 1, (page - 1) * PAGE_SIZE),
         )
         return db.fetchall()
 

@@ -1,14 +1,14 @@
 {% extends "base.html" %}
 {% block content %}
-<div class="heading"><div><h1>Результаты</h1><p>Попытки, ответы и участники без ошибок.</p></div>{% if rows %}<div class="actions"><a class="button" href="{% url 'export' kind %}?before={{ before|urlencode }}">↓ Страница CSV</a><a class="button primary" href="{% url 'export' kind %}?all=1">↓ CSV до {{ export_limit }} строк</a></div>{% endif %}</div>
+<div class="heading"><div><h1>Результаты</h1><p>Попытки, ответы и участники, ответившие на все вопросы правильно.</p></div>{% if rows %}<div class="actions"><a class="button" href="{% url 'export' kind %}?before={{ before|urlencode }}">↓ Страница CSV</a><a class="button primary" href="{% url 'export' kind %}?all=1">↓ CSV до {{ export_limit }} строк</a></div>{% endif %}</div>
 <nav class="tabs" aria-label="Тип отчёта">
   {% for key, details in reports.items %}<a href="{% url 'report' key %}" {% if key == kind %}aria-current="page"{% endif %}>{{ details.0 }}</a>{% endfor %}
   <a href="{% url 'quiz-schedule' %}">Розыгрыш</a>
 </nav>
 <section class="card table-card" aria-label="{{ title }}">
   {% if rows %}<div class="table-overflow" tabindex="0" role="region" aria-label="{{ title }}">
-  <table><thead><tr>{% for column in columns %}<th scope="col">{{ column }}</th>{% endfor %}</tr></thead>
-  <tbody>{% for row in rows %}<tr>{% for cell in row %}{% if forloop.first %}<th scope="row">{{ cell }}</th>{% else %}<td>{{ cell }}</td>{% endif %}{% endfor %}</tr>{% endfor %}</tbody></table></div>
+  <table class="report-table"><thead><tr>{% for column in columns %}<th scope="col">{{ column }}</th>{% endfor %}</tr></thead>
+  <tbody>{% for row in rows %}<tr>{% for cell in row %}{% if forloop.first %}<th scope="row">{{ cell }}</th>{% else %}<td>{% if cell is True %}Да{% elif cell is False %}Нет{% else %}{{ cell|default_if_none:"—" }}{% endif %}</td>{% endif %}{% endfor %}</tr>{% endfor %}</tbody></table></div>
   {% else %}<div class="empty"><span class="tile-icon" aria-hidden="true">▤</span><h2>Нет записей на этой странице</h2><p>Отчёт заполнится после прохождения квиза участниками.</p></div>{% endif %}
   {% if before or next_cursor %}<nav class="pagination" aria-label="Страницы отчёта">
     {% if before %}<a class="button" href="{% url 'report' kind %}">К первой странице</a>{% endif %}
