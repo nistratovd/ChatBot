@@ -53,12 +53,24 @@ REPORTS = {
 }
 ATTEMPT_STATUS = "CASE WHEN a.completed_at IS NULL THEN 'В процессе' ELSE 'Завершена' END"
 ATTEMPT_ANSWER_COUNT = "(SELECT count(*) FROM user_answers WHERE attempt_id=a.id)"
+RECORDED_ATTEMPT = """(a.total_questions > 0 OR a.completed_at IS NOT NULL OR
+    EXISTS (SELECT 1 FROM user_answers WHERE attempt_id=a.id))"""
+
+DASHBOARD_COUNTS = f"""
+    SELECT (SELECT count(*) FROM questions WHERE is_active),
+           count(*), count(completed_at),
+           (SELECT count(*) FROM successful_users),
+           (SELECT count(*) FROM quiz_allowed_users),
+           (SELECT COALESCE(pending_chat_id, chat_id) IS NOT NULL FROM quiz_access_settings WHERE singleton)
+    FROM quiz_attempts a WHERE {RECORDED_ATTEMPT}
+"""
 
 DASHBOARD_ATTEMPTS = f"""
     SELECT a.telegram_user_id, {ATTEMPT_STATUS},
            {ATTEMPT_ANSWER_COUNT}::text || ' / ' || a.total_questions::text,
            a.correct_answers, a.started_at
-    FROM quiz_attempts a ORDER BY a.started_at DESC, a.id DESC LIMIT 5
+    FROM quiz_attempts a WHERE {RECORDED_ATTEMPT}
+    ORDER BY a.started_at DESC, a.id DESC LIMIT 5
 """
 
 REPORT_QUERIES = {
@@ -97,7 +109,10 @@ MAINTENANCE_STATEMENT_TIMEOUT = "120s"
 
 def report_query(kind, before=None, *, paged=False):
     by_time, by_id = REPORT_SORT[kind]
-    where = f" WHERE ({by_time}, {by_id}) < (%s, %s)" if before else ""
+    conditions = [RECORDED_ATTEMPT] if kind == "attempts" else []
+    if before:
+        conditions.append(f"({by_time}, {by_id}) < (%s, %s)")
+    where = " WHERE " + " AND ".join(conditions) if conditions else ""
     ordering = f" ORDER BY {by_time} DESC, {by_id} DESC"
     query = REPORT_QUERIES[kind]
     if kind == "answers":
@@ -137,14 +152,7 @@ def cursor(*, lock_quiz=False, statement_timeout="5s"):
 
 def dashboard():
     with cursor() as db:
-        db.execute("""
-            SELECT (SELECT count(*) FROM questions WHERE is_active),
-                   count(*), count(completed_at),
-                   (SELECT count(*) FROM successful_users),
-                   (SELECT count(*) FROM quiz_allowed_users),
-                   (SELECT COALESCE(pending_chat_id, chat_id) IS NOT NULL FROM quiz_access_settings WHERE singleton)
-            FROM quiz_attempts
-        """)
+        db.execute(DASHBOARD_COUNTS)
         questions, attempts, finished, winners, access_count, membership_enabled = db.fetchone()
         db.execute(DASHBOARD_ATTEMPTS)
         latest = db.fetchall()

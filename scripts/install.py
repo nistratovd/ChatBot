@@ -657,10 +657,12 @@ def revise_quiz_options(args, config):
         "--starts-at": args.starts_at,
         "--ends-at": args.ends_at,
     }
-    if not any(overrides.values()):
+    if not args.enable_reset and not any(overrides.values()):
         return False
     if not config["web"]:
         raise InstallError("Для настройки квиза нужна установленная веб-панель.")
+    if args.enable_reset:
+        config["web"]["WEB_ALLOW_RESET"] = "1"
     options = config["quiz"]
     settings = dict(zip(options[::2], options[1::2], strict=True))
     settings.update((flag, value) for flag, value in overrides.items() if value is not None)
@@ -682,7 +684,7 @@ def install(args, account):
         if revised or config.get("verified_token_sha256") != previous_digest:
             store_state(state, config)
     else:
-        if args.skip_quiz_settings or args.membership_chat or args.starts_at:
+        if args.skip_quiz_settings or args.membership_chat or args.starts_at or args.enable_reset:
             raise InstallError("Изменение отложенных настроек доступно после первого запуска.")
         if not sys.stdin.isatty():
             raise InstallError("Первый запуск выполните в терминале.")
@@ -766,6 +768,11 @@ def main():
         "--skip-quiz-settings",
         action="store_true",
         help="Отбросить ещё не применённые настройки квиза. Уже сохранённые настройки сохраняются.",
+    )
+    parser.add_argument(
+        "--enable-reset",
+        action="store_true",
+        help="Включить обслуживание и очистку после публикации итогов.",
     )
     parser.add_argument("--membership-chat", help="Новый Telegram ID чата для проверки членства.")
     parser.add_argument("--starts-at", help="Новое начало квиза в ISO 8601 со смещением.")

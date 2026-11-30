@@ -70,7 +70,33 @@ class QuizScheduleTests(WebTestCase):
             self.sql("SELECT min_correct_percent, winner_count FROM quiz_run_settings"), [(90, 2)]
         )
 
+    def test_empty_quiz_does_not_record_attempts_and_legacy_rows_are_hidden(self):
+        actor = User(id=1234, first_name="Участник", is_bot=False)
+        second = User(id=5678, first_name="Другой участник", is_bot=False)
+        self.sql("INSERT INTO quiz_attempts (telegram_user_id) VALUES (1234)")
+
+        async def flow():
+            async with await self.open_pool() as pool:
+                repo = QuizRepository(pool)
+                for participant in (actor, second):
+                    with self.assertRaisesRegex(QuizClosed, "Нет активного квиза"):
+                        await repo.get_or_create_active_attempt(participant)
+                self.assertEqual(await pool.fetchval("SELECT count(*) FROM quiz_attempts"), 1)
+                await pool.execute(
+                    "INSERT INTO questions (sort_order, text) VALUES (1, 'Тестовый вопрос')"
+                )
+                attempt_id = await pool.fetchval("SELECT id FROM quiz_attempts")
+                attempt = await repo.get_or_create_active_attempt(actor)
+                self.assertEqual((attempt.id, attempt.total_questions), (attempt_id, 1))
+
+        self.assertEqual(quiz.dashboard()["attempt_count"], 0)
+        self.assertEqual(quiz.dashboard()["latest"], [])
+        self.assertEqual(quiz.report_rows("attempts"), [])
+        asyncio.run(flow())
+        self.assertEqual(quiz.dashboard()["attempt_count"], 1)
+
     def test_gate_rejects_before_start_paused_and_at_end(self):
+        self.sql("INSERT INTO questions (sort_order, text) VALUES (1, 'Тестовый вопрос')")
         actor = User(id=1234, first_name="Участник", is_bot=False)
 
         async def flow():
@@ -434,6 +460,7 @@ class QuizScheduleTests(WebTestCase):
         )
 
     def test_bot_writes_use_current_access_policy(self):
+        self.sql("INSERT INTO questions (sort_order, text) VALUES (1, 'Тестовый вопрос')")
         actor = User(id=54, first_name="Тест", is_bot=False)
 
         async def flow():

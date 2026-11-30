@@ -1,7 +1,7 @@
 import asyncio
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from aiogram.enums import ChatMemberStatus, ChatType
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
@@ -78,9 +78,15 @@ class TelegramAccessTests(IsolatedAsyncioTestCase):
 
     async def test_welcome_is_escaped_and_sent_after_access(self):
         self.repo.list_bot_messages.return_value = []
-        self.repo.get_or_create_active_attempt.return_value = SimpleNamespace(total_questions=0)
+        self.repo.get_or_create_active_attempt.return_value = SimpleNamespace(
+            id=1, total_questions=1
+        )
         message = self.message()
-        await start_quiz(message, self.repo)
+        with (
+            patch("app.bot.hide_restart_keyboard_for_active_quiz", new_callable=AsyncMock),
+            patch("app.bot.send_next_question", new_callable=AsyncMock),
+        ):
+            await start_quiz(message, self.repo)
         self.assertEqual(message.answer.await_args_list[0].args[0], "Привет &lt;участник&gt;")
         self.bot.get_chat_member.assert_awaited_once_with(
             chat_id=self.policy.chat_id, user_id=17, request_timeout=8

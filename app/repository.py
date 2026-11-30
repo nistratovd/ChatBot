@@ -9,7 +9,7 @@ from aiogram.types import User
 from app.locks import QUIZ_EXCLUSIVE_LOCK, QUIZ_SHARED_LOCK
 from app.models import AllowedUser, AnswerOption, Attempt, Question
 from app.quiz_access import AccessPolicy, AccessPolicyChanged
-from app.quiz_run import SavedAnswer, require_open_quiz
+from app.quiz_run import QuizClosed, SavedAnswer, require_open_quiz
 
 
 class QuizRepository:
@@ -236,6 +236,8 @@ class QuizRepository:
             )
             if row is None:
                 total_questions = await _count_active_questions(conn)
+                if not total_questions:
+                    raise QuizClosed("Нет активного квиза.")
                 row = await conn.fetchrow(
                     """
                     INSERT INTO quiz_attempts (
@@ -448,6 +450,8 @@ async def _refresh_unanswered_attempt_total(
         return row
 
     total_questions = await _count_active_questions(conn)
+    if not total_questions:
+        raise QuizClosed("Нет активного квиза.")
     if total_questions == row["total_questions"]:
         return row
 

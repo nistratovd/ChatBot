@@ -35,6 +35,7 @@ class InstallerTests(TestCase):
             args = SimpleNamespace(
                 build_ca=None,
                 skip_quiz_settings=False,
+                enable_reset=False,
                 membership_chat=None,
                 starts_at=None,
                 ends_at=None,
@@ -96,8 +97,11 @@ class InstallerTests(TestCase):
             "web": {"WEB_BIND": "127.0.0.1:8443"},
             "quiz": ["--membership-chat", "-100111", "--threshold", "90"],
         }
-        args = SimpleNamespace(membership_chat="-100222", starts_at=None, ends_at=None)
+        args = SimpleNamespace(
+            membership_chat="-100222", starts_at=None, ends_at=None, enable_reset=True
+        )
         self.assertTrue(install.revise_quiz_options(args, config))
+        self.assertEqual(config["web"]["WEB_ALLOW_RESET"], "1")
         self.assertEqual(config["quiz"], ["--membership-chat", "-100222", "--threshold", "90"])
 
     def test_cached_token_survives_outage_but_rotation_requires_validation(self):
@@ -182,6 +186,7 @@ class InstallerTests(TestCase):
             args = SimpleNamespace(
                 build_ca=None,
                 skip_quiz_settings=False,
+                enable_reset=False,
                 membership_chat=None,
                 starts_at=None,
                 ends_at=None,
@@ -205,7 +210,10 @@ class InstallerTests(TestCase):
             self.assertEqual(latest["quiz"], [])
             self.assertEqual(initial["web"], latest["web"])
             self.assertEqual(initial["setup"], latest["setup"])
+            args.enable_reset = True
             install.install(args, "operator")
+            self.assertEqual(json.loads(state.read_text())["web"]["WEB_ALLOW_RESET"], "1")
+            self.assertEqual(systemd.call_args.args[0]["web"]["WEB_ALLOW_RESET"], "1")
             self.assertEqual(systemd.call_count, 3)
 
 

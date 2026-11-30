@@ -81,15 +81,6 @@ async def start_quiz(message: Message, repo: QuizRepository) -> None:
         sent = await message.answer(escape_html_text(policy.welcome_message), protect_content=True)
         await remember_bot_message(repo, sent, message.from_user.id)
 
-    if attempt.total_questions == 0:
-        sent = await message.answer(
-            "Нет активного квиза",
-            reply_markup=restart_keyboard(),
-            protect_content=True,
-        )
-        await remember_bot_message(repo, sent, message.from_user.id)
-        return
-
     await hide_restart_keyboard_for_active_quiz(message, repo, message.from_user.id)
 
     await send_next_question(
