@@ -39,7 +39,7 @@ class QuizRepository:
         )
         if correct is None:
             return text
-        return f"{text}\n\nВаш результат\nПравильных ответов: {correct}\nНеправильных ответов: {incorrect}"
+        return f"{text}\n\nТвой результат:\nПравильных ответов: {correct}\nНеправильных ответов: {incorrect}"
 
     async def access_policy(self, user_id: int, *, connection=None) -> AccessPolicy:
         reader = self.pool if connection is None else connection

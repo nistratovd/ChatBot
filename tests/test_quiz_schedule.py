@@ -140,7 +140,7 @@ class QuizScheduleTests(WebTestCase):
                 message.answer.assert_awaited_once()
                 self.assertEqual(
                     message.answer.await_args.args[0],
-                    "Спасибо &lt;участник&gt;!\n\nВаш результат\n"
+                    "Спасибо &lt;участник&gt;!\n\nТвой результат:\n"
                     "Правильных ответов: 1\nНеправильных ответов: 1",
                 )
                 self.assertIn(
