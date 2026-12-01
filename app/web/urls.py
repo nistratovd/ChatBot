@@ -36,6 +36,7 @@ urlpatterns = [
     path("questions/export/", views.question_export, name="question-export"),
     path("questions/<dbid:question_id>/export/", views.question_export, name="question-export-one"),
     path("questions/<dbid:question_id>/", views.question_editor, name="question-edit"),
+    path("questions/<dbid:question_id>/photo/", views.question_photo, name="question-photo"),
     path("questions/<dbid:question_id>/delete/", views.question_remove, name="question-remove"),
     path("access/", views.access, name="access"),
     path("access/telegram/", views.telegram_access, name="telegram-access"),

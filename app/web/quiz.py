@@ -299,6 +299,18 @@ def get_question(question_id):
     ), options
 
 
+def question_photo(question_id):
+    with cursor() as db:
+        db.execute(
+            """
+            SELECT media_format, media_data FROM questions
+            WHERE id=%s AND media_format IN ('jpeg', 'png')
+            """,
+            (question_id,),
+        )
+        return db.fetchone()
+
+
 def ensure_content_editable(db):
     db.execute("""
         SELECT EXISTS (SELECT 1 FROM quiz_attempts WHERE total_questions > 0 OR completed_at IS NOT NULL)

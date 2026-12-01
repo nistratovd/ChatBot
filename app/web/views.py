@@ -314,6 +314,16 @@ def question_export(request, question_id=None):
     )
 
 
+@require_GET
+def question_photo(request, question_id):
+    photo = quiz.question_photo(question_id)
+    if photo is None:
+        raise Http404
+    image_format, content = photo
+    content_type = {"jpeg": "image/jpeg", "png": "image/png"}[image_format]
+    return HttpResponse(content, content_type=content_type)
+
+
 def save_error(form, exc):
     if isinstance(exc, quiz.ContentInUse):
         form.add_error(

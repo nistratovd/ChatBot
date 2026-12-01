@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 import asyncpg
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connections
+from django.test import Client
 from PIL import Image
 
 from app.bot import _send_question
@@ -71,7 +72,18 @@ class QuestionMediaTests(WebTestCase):
 
         asyncio.run(send("png"))
         editor = "/questions/1/"
-        self.assertContains(self.get(editor), "Загружен файл PNG")
+        preview = "/questions/1/photo/"
+        page = self.get(editor)
+        self.assertContains(page, "Загружен файл PNG")
+        self.assertContains(page, f'src="{preview}"')
+        self.assertRedirects(
+            Client().get(preview, secure=True), "/login/", fetch_redirect_response=False
+        )
+        response = self.get(preview)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Content-Type"], "image/png")
+        self.assertEqual(response["Cache-Control"], "no-store")
+        self.assertEqual(response.content, self.sql("SELECT media_data FROM questions")[0][0])
 
         def save(**changes):
             form = self.get(editor).context["form"]
@@ -90,6 +102,8 @@ class QuestionMediaTests(WebTestCase):
         )
         save(media=SimpleUploadedFile("video.mp4", video, content_type="video/mp4"))
         asyncio.run(send("mp4"))
+        self.assertNotContains(self.get(editor), f'src="{preview}"')
+        self.assertEqual(self.get(preview).status_code, 404)
 
         quiz.import_questions(
             [

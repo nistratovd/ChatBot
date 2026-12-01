@@ -160,6 +160,16 @@ td:last-child, th:last-child { min-width: 115px; }
 .editor > p, .editor-card > p { margin-bottom: 15px; }
 .editor-card { padding: clamp(17px, 3vw, 27px); }
 .editor-card > h2 { margin-bottom: 10px; }
+.question-photo {
+  display: block;
+  max-width: 100%;
+  max-height: 320px;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: 8px;
+  margin-bottom: 10px;
+}
 .form-flow { display: grid; gap: 13px; }
 .form-flow > .actions { margin-top: 0; }
 .field { margin: 12px 0; min-width: 0; }

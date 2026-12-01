@@ -5,7 +5,16 @@
 <div class="heading"><div><h1>{{ title }}</h1><p>Первый активный вопрос отображается как приветствие.</p></div></div>
 <form method="post" enctype="multipart/form-data" class="editor form-flow">
   {% csrf_token %}
-  <section class="card editor-card"><h2>Вопрос</h2>{% if media_format %}<p>Загружен файл {{ media_format|upper }}. Выберите новый файл, чтобы заменить его.</p>{% endif %}{% include "fields.html" %}</section>
+  <section class="card editor-card">
+    <h2>Вопрос</h2>
+    {% if media_format %}
+      {% if media_format == "jpeg" or media_format == "png" %}
+        <img class="question-photo" src="{% url 'question-photo' question_id %}" alt="Загруженное фото к вопросу" decoding="async">
+      {% endif %}
+      <p>Загружен файл {{ media_format|upper }}. Выберите новый файл, чтобы заменить его.</p>
+    {% endif %}
+    {% include "fields.html" %}
+  </section>
   <section class="card editor-card" aria-labelledby="options-title">
     <h2 id="options-title">Варианты ответа</h2><p>Добавьте до 10 вариантов и отметьте правильные.</p>
     {{ formset.management_form }}{{ formset.non_form_errors }}
