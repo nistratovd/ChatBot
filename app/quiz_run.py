@@ -62,10 +62,11 @@ async def draw_due_winners(pool: asyncpg.Pool) -> bool:
         starts_at, ends_at, threshold, limit, template, publication_chat_id = draw
         rows = await conn.fetch(
             """
-            SELECT telegram_user_id, username, correct_answers, total_questions, count(*) OVER () AS eligible_count
+            SELECT telegram_user_id, username, first_name, last_name, correct_answers, total_questions,
+                   count(*) OVER () AS eligible_count
             FROM (
                 SELECT DISTINCT ON (telegram_user_id)
-                       telegram_user_id, username, correct_answers, total_questions
+                       telegram_user_id, username, first_name, last_name, correct_answers, total_questions
                 FROM quiz_attempts
                 WHERE started_at >= $1 AND completed_at >= $1 AND completed_at < $2
                   AND total_questions > 0
@@ -84,7 +85,14 @@ async def draw_due_winners(pool: asyncpg.Pool) -> bool:
         winners = [
             {
                 key: row[key]
-                for key in ("telegram_user_id", "username", "correct_answers", "total_questions")
+                for key in (
+                    "telegram_user_id",
+                    "username",
+                    "first_name",
+                    "last_name",
+                    "correct_answers",
+                    "total_questions",
+                )
             }
             for row in rows
         ]

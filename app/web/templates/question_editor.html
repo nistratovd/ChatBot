@@ -2,7 +2,7 @@
 {% block head %}<script src="{% url 'editor-js' %}" defer></script>{% endblock %}
 {% block content %}
 <a class="back" href="{% url 'questions' %}">← К вопросам</a>
-<div class="heading"><div><h1>{{ title }}</h1><p>Первый активный вопрос отображается как приветствие.</p></div></div>
+<div class="heading"><div><h1>{{ title }}</h1></div></div>
 <form method="post" enctype="multipart/form-data" class="editor form-flow">
   {% csrf_token %}
   <section class="card editor-card">

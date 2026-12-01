@@ -285,10 +285,8 @@ class QuizRepository:
                     active_questions.id, active_questions.sort_order, active_questions.text,
                     active_questions.photo_url, active_questions.photo_file_id,
                     active_questions.media_format, active_questions.media_data,
-                    NULLIF(
-                        ROW_NUMBER() OVER (ORDER BY active_questions.sort_order ASC, active_questions.id ASC) - 1,
-                        0
-                    )::int AS display_number
+                    ROW_NUMBER() OVER (ORDER BY active_questions.sort_order, active_questions.id)::int
+                        AS display_number
                 FROM questions active_questions
                 WHERE active_questions.is_active = TRUE
             ) q
@@ -427,13 +425,15 @@ async def _complete_attempt(conn, attempt_id: int, user: User, answered_at: date
     await conn.execute(
         """
         UPDATE quiz_attempts
-        SET completed_at=$3, is_all_correct=$2, username=$4
+        SET completed_at=$3, is_all_correct=$2, username=$4, first_name=$5, last_name=$6
         WHERE id=$1 AND completed_at IS NULL
         """,
         attempt_id,
         is_all_correct,
         answered_at,
         user.username,
+        user.first_name,
+        user.last_name,
     )
     if is_all_correct:
         await conn.execute(

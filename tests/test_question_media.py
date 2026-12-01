@@ -66,7 +66,7 @@ class QuestionMediaTests(WebTestCase):
                 method.assert_awaited_once()
                 kwargs = method.await_args.kwargs
                 self.assertEqual(kwargs[field].data, question.media_data)
-                self.assertEqual(kwargs["caption"], "Синтетический вопрос")
+                self.assertEqual(kwargs["caption"], "Вопрос 1:\nСинтетический вопрос")
                 self.assertEqual(len(kwargs["reply_markup"].inline_keyboard), 2)
                 message.answer.assert_not_awaited()
 

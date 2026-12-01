@@ -12,6 +12,7 @@ from django.db import connections
 
 from app.bot import process_answer
 from app.quiz_access import AccessPolicyChanged
+from app.quiz_announcement import format_announcement
 from app.quiz_publication import confirm_channel_publication, publish_draw
 from app.quiz_run import QuizClosed, draw_due_winners
 from app.repository import QuizRepository
@@ -74,7 +75,8 @@ class QuizScheduleTests(WebTestCase):
     def test_final_telegram_message_shows_only_completed_participants_own_score_when_enabled(self):
         self.log_in()
         self.sql("""
-            INSERT INTO questions (sort_order,text) VALUES (1,'Первый вопрос'), (2,'Второй вопрос');
+            INSERT INTO questions (sort_order,text) VALUES (10,'Первый вопрос'), (30,'Второй вопрос');
+            INSERT INTO questions (sort_order,text,is_active) VALUES (20,'Скрытый вопрос',FALSE);
             INSERT INTO answer_options (question_id, text, is_correct, sort_order)
             VALUES (1,'Да',TRUE,1), (1,'Нет',FALSE,2), (2,'Да',TRUE,1), (2,'Нет',FALSE,2);
         """)
@@ -105,10 +107,15 @@ class QuizScheduleTests(WebTestCase):
             async with await self.open_pool() as pool:
                 repo = QuizRepository(pool)
                 own = await repo.get_or_create_active_attempt(first)
+                self.assertEqual((await repo.get_next_question(own.id)).display_number, 1)
                 other = await repo.get_or_create_active_attempt(second)
                 await repo.save_answer(attempt_id=other.id, user=second, option_id=1)
                 await repo.save_answer(attempt_id=other.id, user=second, option_id=3)
                 await repo.save_answer(attempt_id=own.id, user=first, option_id=1)
+                next_question = await repo.get_next_question(own.id)
+                self.assertEqual(
+                    (next_question.text, next_question.display_number), ("Второй вопрос", 2)
+                )
                 for attempt_id, user_id in (
                     (own.id, first.id),
                     (other.id, first.id),
@@ -245,7 +252,9 @@ class QuizScheduleTests(WebTestCase):
                 (3,'another',now()-interval '110 minutes',now()-interval '90 minutes',100,95),
                 (4,'below',now()-interval '110 minutes',now()-interval '90 minutes',100,89),
                 (5,'uncompleted',now()-interval '110 minutes',NULL,100,100),
-                (6,'outside',now()-interval '3 hours',now()-interval '2 hours 5 minutes',100,100)
+                (6,'outside',now()-interval '3 hours',now()-interval '2 hours 5 minutes',100,100);
+            UPDATE quiz_attempts SET first_name='Иван', last_name='Иванов' WHERE username='full';
+            UPDATE quiz_attempts SET first_name='Анна' WHERE username='boundary'
         """)
 
         async def draw():
@@ -262,6 +271,8 @@ class QuizScheduleTests(WebTestCase):
             sum(f"@{name}" in announcement for name in ("full", "boundary", "another")), 2
         )
         self.assertNotIn("@below", announcement)
+        names = ("Иван Иванов @full", "Анна @boundary", "@another")
+        self.assertEqual(sum(name in announcement for name in names), 2)
         self.log_in()
         self.assertContains(self.get("/quiz/"), announcement.splitlines()[0])
         self.assertContains(self.get("/quiz/"), "Выбрано: 2")
@@ -594,9 +605,23 @@ class QuizScheduleTests(WebTestCase):
 
         asyncio.run(flow())
 
+    def test_long_winner_names_fit_within_the_telegram_message_limit(self):
+        winners = [
+            {"first_name": "А" * 64, "last_name": "Б" * 64, "username": f"winner{number}"}
+            for number in range(100)
+        ]
+        announcement = format_announcement("Итоги\n{winners}", winners, 100, len(winners))
+        self.assertLessEqual(len(announcement.encode("utf-16-le")) // 2, 4096)
+        self.assertEqual(len(announcement.splitlines()), 101)
+        for winner in winners:
+            self.assertIn(f"@{winner['username']}\n", announcement + "\n")
+
     def test_public_announcement_keeps_unnamed_winner_id_private(self):
         self.create_draw_target()
-        self.sql("UPDATE quiz_attempts SET username=NULL, telegram_user_id=87654321")
+        self.sql("""
+            UPDATE quiz_attempts SET username=NULL, first_name='Анна', last_name='Петрова',
+                telegram_user_id=87654321
+        """)
         client = AsyncMock()
         client.send_message.return_value = SimpleNamespace(message_id=44)
         client.get_chat_member.return_value = SimpleNamespace(
@@ -610,7 +635,7 @@ class QuizScheduleTests(WebTestCase):
 
         asyncio.run(flow())
         sent = client.send_message.await_args.kwargs["text"]
-        self.assertIn("без публичного ника", sent)
+        self.assertIn("Анна Петрова (без публичного ника)", sent)
         self.assertNotIn("87654321", sent)
         self.log_in()
         self.assertContains(self.get("/quiz/"), "87654321")

@@ -9,7 +9,7 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 
-from app.quiz_announcement import format_announcement, validate_announcement
+from app.quiz_announcement import MAX_ANNOUNCEMENT_UNITS, format_announcement, validate_announcement
 from app.web.question_media import (
     MAX_IMPORT_QUESTIONS,
     MAX_MEDIA_BYTES,
@@ -279,7 +279,7 @@ class QuizScheduleForm(forms.Form):
         count = data.get("winner_count")
         if template and count:
             sample = format_announcement(template, [{"username": "x" * 32}] * count, 100, 2**63 - 1)
-            if len(sample.encode("utf-16-le")) // 2 > 4096:
+            if len(sample.encode("utf-16-le")) // 2 > MAX_ANNOUNCEMENT_UNITS:
                 self.add_error(
                     "announcement_template", "Сократите шаблон для выбранного числа победителей."
                 )

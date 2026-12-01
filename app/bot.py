@@ -312,10 +312,7 @@ async def _send_question(
     attempt_id: int,
     intro_text: str | None = None,
 ) -> None:
-    if question.display_number is None:
-        text = escape_html_text(question.text)
-    else:
-        text = f"Вопрос {question.display_number}:\n{escape_html_text(question.text)}"
+    text = f"Вопрос {question.display_number}:\n{escape_html_text(question.text)}"
 
     if intro_text:
         text = f"{escape_html_text(intro_text)}\n\n{text}"
