@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block content %}
 <a class="back" href="{% url 'questions' %}">← К вопросам</a>
-<div class="heading"><div><h1>Импорт вопросов</h1><p>Загрузите до 100 вопросов одним JSON-файлом в UTF-8.</p></div></div>
+<div class="heading"><div><h1>Импорт вопросов</h1><p>Загрузите до 100 вопросов одним JSON-файлом в UTF-8 размером до 16 МиБ.</p></div></div>
 <form class="card editor" method="post" enctype="multipart/form-data">
   {% csrf_token %}
   <p>Записи с одинаковым порядковым номером обновятся. Остальные вопросы сохранятся.</p>

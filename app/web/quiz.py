@@ -1,8 +1,12 @@
+import json
+from base64 import b64encode
 from contextlib import contextmanager
+from io import BytesIO
 
 from django.db import connections, transaction
 
 from app.locks import QUIZ_TRY_EXCLUSIVE_LOCK
+from app.web.question_media import MAX_IMPORT_QUESTIONS, MAX_QUESTION_IMPORT_BYTES
 
 PAGE_SIZE = 25
 
@@ -194,6 +198,71 @@ def question_list(page):
         return db.fetchall()
 
 
+class QuestionExportTooLarge(Exception):
+    pass
+
+
+def export_questions(question_id=None, *, page=None):
+    limit = PAGE_SIZE if page else MAX_IMPORT_QUESTIONS + 1
+    offset = (page - 1) * PAGE_SIZE if page else 0
+    output = BytesIO()
+    output.write(b"[")
+    count = 0
+    with cursor() as db, db.connection.cursor(name="questions_export") as stream:
+        stream.itersize = 1
+        stream.execute(
+            """
+            SELECT q.sort_order, q.text, q.photo_url, q.photo_file_id, q.is_active,
+                   q.media_format, q.media_data,
+                   COALESCE((
+                       SELECT jsonb_agg(jsonb_build_object('text', o.text, 'is_correct', o.is_correct)
+                                        ORDER BY o.sort_order, o.id)
+                       FROM answer_options o WHERE o.question_id=q.id
+                   ), '[]'::jsonb)::text
+            FROM questions q
+            WHERE (%s::bigint IS NULL OR q.id=%s)
+            ORDER BY q.sort_order, q.id LIMIT %s OFFSET %s
+            """,
+            (question_id, question_id, limit, offset),
+        )
+        for (
+            sort_order,
+            text,
+            photo_url,
+            photo_file_id,
+            active,
+            media_format,
+            media_data,
+            options,
+        ) in stream:
+            if count == MAX_IMPORT_QUESTIONS:
+                raise QuestionExportTooLarge
+            media = None
+            if media_format:
+                if output.tell() + 4 * ((len(media_data) + 2) // 3) > MAX_QUESTION_IMPORT_BYTES:
+                    raise QuestionExportTooLarge
+                media = {"format": media_format, "base64": b64encode(media_data).decode("ascii")}
+            item = {
+                "sort_order": sort_order,
+                "text": text,
+                "photo_url": photo_url,
+                "photo_file_id": photo_file_id,
+                "is_active": active,
+                "media": media,
+                "options": json.loads(options),
+            }
+            encoded = json.dumps(item, ensure_ascii=False).encode("utf-8")
+            if output.tell() + len(encoded) + 5 > MAX_QUESTION_IMPORT_BYTES:
+                raise QuestionExportTooLarge
+            output.write(b",\n" if count else b"\n")
+            output.write(encoded)
+            count += 1
+    if not count:
+        return None
+    output.write(b"\n]\n")
+    return output.getvalue()
+
+
 def get_question(question_id):
     with cursor() as db:
         db.execute(
@@ -276,17 +345,21 @@ def write_question(db, question, options, *, question_id=None, import_by_order=F
     elif import_by_order:
         db.execute(
             """
-            INSERT INTO questions (sort_order, text, photo_url, photo_file_id, is_active)
-            VALUES (%s, %s, %s, %s, %s)
+            INSERT INTO questions (sort_order, text, photo_url, photo_file_id, is_active, media_format, media_data)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (sort_order) DO UPDATE SET text=EXCLUDED.text, photo_url=EXCLUDED.photo_url,
                 photo_file_id=EXCLUDED.photo_file_id, is_active=EXCLUDED.is_active,
-                media_format=CASE WHEN EXCLUDED.photo_url IS NULL AND EXCLUDED.photo_file_id IS NULL
-                                  THEN questions.media_format END,
-                media_data=CASE WHEN EXCLUDED.photo_url IS NULL AND EXCLUDED.photo_file_id IS NULL
-                                THEN questions.media_data END
+                media_format=CASE WHEN %s THEN EXCLUDED.media_format ELSE questions.media_format END,
+                media_data=CASE WHEN %s THEN EXCLUDED.media_data ELSE questions.media_data END
             RETURNING id
         """,
-            fields,
+            (
+                *fields,
+                media_format,
+                media_data,
+                replace_media or "media" in question,
+                replace_media or "media" in question,
+            ),
         )
     else:
         db.execute(

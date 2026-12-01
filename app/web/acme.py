@@ -10,7 +10,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 
-from app.web.question_media import MAX_QUESTION_REQUEST_BYTES, QUESTION_EDITOR_PATH
+from app.web.question_media import (
+    MAX_QUESTION_IMPORT_REQUEST_BYTES,
+    MAX_QUESTION_REQUEST_BYTES,
+    QUESTION_EDITOR_PATH,
+    QUESTION_IMPORT_PATH,
+    QUESTION_MULTIPART_PATH,
+)
 
 LE_DIRECTORY = "https://acme-v02.api.letsencrypt.org/directory"
 DOMAIN = re.compile(
@@ -65,14 +71,21 @@ class AcmeConfig:
         method POST
         path_regexp {QUESTION_EDITOR_PATH}
     }}
+    @question_import {{
+        method POST
+        path {QUESTION_IMPORT_PATH}
+    }}
     @ordinary_request {{
         not {{
             method POST
-            path_regexp {QUESTION_EDITOR_PATH}
+            path_regexp {QUESTION_MULTIPART_PATH}
         }}
     }}
     request_body @question_upload {{
         max_size {MAX_QUESTION_REQUEST_BYTES}
+    }}
+    request_body @question_import {{
+        max_size {MAX_QUESTION_IMPORT_REQUEST_BYTES}
     }}
     request_body @ordinary_request {{
         max_size 270000

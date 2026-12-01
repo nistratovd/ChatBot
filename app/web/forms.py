@@ -1,17 +1,23 @@
 import json
 import re
+from base64 import b64decode
 from datetime import datetime
 from urllib.parse import urlsplit
 
 from django import forms
 from django.conf import settings
 from django.core.exceptions import ValidationError
+from django.core.files.uploadedfile import SimpleUploadedFile
 
 from app.quiz_announcement import format_announcement, validate_announcement
-from app.web.question_media import read_media
+from app.web.question_media import (
+    MAX_IMPORT_QUESTIONS,
+    MAX_MEDIA_BYTES,
+    MAX_QUESTION_IMPORT_BYTES,
+    read_media,
+)
 
 MAX_OPTIONS = 10
-MAX_IMPORT_QUESTIONS = 100
 
 
 class LoginForm(forms.Form):
@@ -349,8 +355,8 @@ class ImportForm(forms.Form):
 
     def clean_document(self):
         document = self.cleaned_data["document"]
-        if document.size > settings.MAX_IMPORT_BYTES:
-            raise ValidationError("Размер файла не должен превышать 250 КБ.")
+        if document.size > MAX_QUESTION_IMPORT_BYTES:
+            raise ValidationError("Размер JSON-файла не должен превышать 16 МиБ.")
         try:
             raw = json.loads(document.read().decode("utf-8-sig"), object_pairs_hook=unique_keys)
         except (ValueError, RecursionError):
@@ -359,6 +365,7 @@ class ImportForm(forms.Form):
             raise ValidationError("В файле должно быть от 1 до 100 вопросов.")
         questions = []
         orders = set()
+        media_bytes = 0
         for number, item in enumerate(raw, start=1):
             try:
                 question, options = parse_question(item)
@@ -369,6 +376,12 @@ class ImportForm(forms.Form):
                 raise ValidationError(
                     f"Проверьте поля, порядковый номер и варианты ответа у вопроса {number}."
                 ) from None
+            if question.get("media"):
+                media_bytes += len(question["media"][1])
+                if media_bytes > MAX_QUESTION_IMPORT_BYTES:
+                    raise ValidationError(
+                        "Вложения слишком велики. Разделите вопросы на несколько JSON-файлов."
+                    )
             questions.append((question, options))
         return questions
 
@@ -381,7 +394,7 @@ def unique_keys(pairs):
 
 
 def parse_question(item):
-    allowed = {"sort_order", "text", "photo_url", "photo_file_id", "is_active", "options"}
+    allowed = {"sort_order", "text", "photo_url", "photo_file_id", "is_active", "options", "media"}
     if (
         not isinstance(item, dict)
         or item.keys() - allowed
@@ -416,7 +429,30 @@ def parse_question(item):
         cleaned_options[order] = option_form.cleaned_data
     if not any(option["is_correct"] for option in cleaned_options.values()):
         raise ValueError
-    return form.cleaned_data, [cleaned_options[key] for key in sorted(cleaned_options)]
+    question = form.cleaned_data
+    if "media" in item:
+        question["media"] = parse_question_media(item["media"])
+        if question["media"] and (question["photo_url"] or question["photo_file_id"]):
+            raise ValueError
+    return question, [cleaned_options[key] for key in sorted(cleaned_options)]
+
+
+def parse_question_media(media):
+    if media is None:
+        return None
+    if (
+        not isinstance(media, dict)
+        or set(media) != {"format", "base64"}
+        or media["format"] not in ("jpeg", "png", "mp4")
+        or not isinstance(media["base64"], str)
+        or len(media["base64"]) > 4 * ((MAX_MEDIA_BYTES + 2) // 3)
+    ):
+        raise ValueError
+    content = b64decode(media["base64"], validate=True)
+    media_format, content = read_media(SimpleUploadedFile("attachment", content))
+    if media_format != media["format"]:
+        raise ValueError
+    return media_format, content
 
 
 def parse_page(value):

@@ -14,7 +14,12 @@ from django.urls import Resolver404, resolve
 from django.utils.crypto import get_random_string, salted_hmac
 
 from app.web.models import RequestWindow, UsedConfirmation
-from app.web.question_media import MAX_QUESTION_REQUEST_BYTES, QUESTION_EDITOR_PATH
+from app.web.question_media import (
+    MAX_QUESTION_IMPORT_REQUEST_BYTES,
+    MAX_QUESTION_REQUEST_BYTES,
+    QUESTION_EDITOR_PATH,
+    QUESTION_IMPORT_PATH,
+)
 
 audit_logger = logging.getLogger("quiz.audit")
 PUBLIC_VIEWS = {"login", "style", "editor-js"}
@@ -64,10 +69,11 @@ class RequestBounds:
             if not size.isascii() or not size.isdecimal() or len(size) > 12:
                 return HttpResponse("Укажите размер запроса.", status=411)
             limit = settings.MAX_REQUEST_BYTES
-            if request.content_type == "multipart/form-data" and re.fullmatch(
-                QUESTION_EDITOR_PATH, request.path_info
-            ):
-                limit = MAX_QUESTION_REQUEST_BYTES
+            if request.content_type == "multipart/form-data":
+                if request.path_info == QUESTION_IMPORT_PATH:
+                    limit = MAX_QUESTION_IMPORT_REQUEST_BYTES
+                elif re.fullmatch(QUESTION_EDITOR_PATH, request.path_info):
+                    limit = MAX_QUESTION_REQUEST_BYTES
             if int(size) > limit:
                 audit("request_too_large")
                 return HttpResponse("Превышен допустимый размер запроса.", status=413)
@@ -103,7 +109,7 @@ class StaffAccess:
             return HttpResponseRedirect(settings.LOGIN_URL)
         if route != "logout":
             scope, limit = ("write", 30) if request.method == "POST" else ("read", 120)
-            if route in {"export", "archive-export"}:
+            if route in {"export", "archive-export", "question-export", "question-export-one"}:
                 scope, limit = "export", 10
             if not take_request_slot(scope, str(request.user.pk), limit=limit, seconds=60):
                 audit("rate_limited", request, detail=scope)

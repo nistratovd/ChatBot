@@ -135,7 +135,6 @@ for host in WEB_PHOTO_HOSTS:
     if host.endswith((".localhost", ".local", ".internal", ".")):
         raise ImproperlyConfigured("Specify exact public DNS photo hosts.")
 MAX_REQUEST_BYTES = 270_000
-MAX_IMPORT_BYTES = 250_000
 DATA_UPLOAD_MAX_MEMORY_SIZE = MAX_REQUEST_BYTES
 DATA_UPLOAD_MAX_NUMBER_FIELDS = 140
 DATA_UPLOAD_MAX_NUMBER_FILES = 1

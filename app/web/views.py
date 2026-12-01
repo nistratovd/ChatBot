@@ -285,6 +285,35 @@ def questions(request):
     )
 
 
+@require_GET
+def question_export(request, question_id=None):
+    page = None
+    if question_id is None and "page" in request.GET:
+        page = parse_page(request.GET["page"])
+    try:
+        document = quiz.export_questions(question_id, page=page)
+    except quiz.QuestionExportTooLarge:
+        messages.error(
+            request,
+            "Лимит JSON — 100 вопросов и 16 МиБ. Скачайте текущую страницу или вопросы отдельными файлами.",
+        )
+        return redirect("questions")
+    if document is None:
+        raise Http404
+    if question_id:
+        scope, name = "single", f"question-{question_id}.json"
+    elif page:
+        scope, name = "page", f"questions-page-{page}.json"
+    else:
+        scope, name = "all", "questions.json"
+    audit("questions_exported", request, detail=scope)
+    return HttpResponse(
+        document,
+        content_type="application/json; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{name}"'},
+    )
+
+
 def save_error(form, exc):
     if isinstance(exc, quiz.ContentInUse):
         form.add_error(

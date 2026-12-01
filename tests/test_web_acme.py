@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from app.web.acme import LE_DIRECTORY, AcmeConfig, AcmeError
 from app.web.deploy import DeployError, gunicorn_args
-from app.web.question_media import MAX_QUESTION_REQUEST_BYTES
+from app.web.question_media import MAX_QUESTION_IMPORT_REQUEST_BYTES, MAX_QUESTION_REQUEST_BYTES
 
 
 class AutomaticHTTPSTests(TestCase):
@@ -25,6 +25,7 @@ class AutomaticHTTPSTests(TestCase):
         caddyfile = config.caddyfile("127.0.0.1:8443")
         self.assertIn(f"dir {LE_DIRECTORY}", caddyfile)
         self.assertIn("max_size 270000", caddyfile)
+        self.assertIn(f"max_size {MAX_QUESTION_IMPORT_REQUEST_BYTES}", caddyfile)
         self.assertIn(f"max_size {MAX_QUESTION_REQUEST_BYTES}", caddyfile)
         self.assertIn("header_up X-Quiz-Client-IP {http.request.remote.host}", caddyfile)
         self.assertEqual(config.app_environment({})["WEB_TRUST_PROXY"], "1")

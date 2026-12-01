@@ -2,12 +2,12 @@
 {% block content %}
 <div class="heading">
   <div><h1>Вопросы</h1><p>Состав, порядок и варианты ответов квиза.</p></div>
-  <div class="actions"><a href="{% url 'question-import' %}" class="button">Импорт JSON</a><a href="{% url 'question-new' %}" class="button primary">＋ Новый вопрос</a></div>
+  <div class="actions"><a href="{% url 'question-import' %}" class="button">Импорт JSON</a>{% if rows %}<a href="{% url 'question-export' %}" class="button">Экспорт JSON</a>{% if previous or following %}<a href="{% url 'question-export' %}?page={{ page }}" class="button">Экспорт страницы</a>{% endif %}{% endif %}<a href="{% url 'question-new' %}" class="button primary">＋ Новый вопрос</a></div>
 </div>
 <section class="card table-card" aria-label="Список вопросов">
   {% if rows %}<div class="table-overflow" tabindex="0" role="region" aria-label="Список вопросов">
   <table><thead><tr><th scope="col">Порядок</th><th scope="col">Текст вопроса</th><th scope="col">Вариантов</th><th scope="col">Статус</th><th scope="col">Действие</th></tr></thead><tbody>
-  {% for id, order, text, active, options in rows %}<tr><td>{{ order }}</td><th scope="row">{{ text|truncatechars:135 }}</th><td>{{ options }}</td><td><span class="pill {% if active %}positive{% endif %}">{% if active %}Активен{% else %}Скрыт{% endif %}</span></td><td><a class="text-link" href="{% url 'question-edit' id %}" aria-label="Редактировать вопрос {{ order }}">Изменить <span aria-hidden="true">→</span></a></td></tr>{% endfor %}
+  {% for id, order, text, active, options in rows %}<tr><td>{{ order }}</td><th scope="row">{{ text|truncatechars:135 }}</th><td>{{ options }}</td><td><span class="pill {% if active %}positive{% endif %}">{% if active %}Активен{% else %}Скрыт{% endif %}</span></td><td><a class="text-link" href="{% url 'question-edit' id %}" aria-label="Редактировать вопрос {{ order }}">Изменить <span aria-hidden="true">→</span></a> <a class="text-link" href="{% url 'question-export-one' id %}" aria-label="Скачать вопрос {{ order }} в JSON">JSON</a></td></tr>{% endfor %}
   </tbody></table></div>
   {% else %}<div class="empty"><span class="tile-icon" aria-hidden="true">☷</span><h2>Вопросов на этой странице нет</h2><p>Добавьте вопрос вручную или импортируйте JSON.</p><a class="button primary" href="{% url 'question-new' %}">Создать вопрос</a></div>{% endif %}
   {% include "pagination.html" %}

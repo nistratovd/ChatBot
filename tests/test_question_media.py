@@ -1,5 +1,7 @@
 import asyncio
+import json
 import random
+from base64 import b64decode
 from io import BytesIO
 from struct import pack
 from unittest.mock import AsyncMock
@@ -116,6 +118,91 @@ class QuestionMediaTests(WebTestCase):
         self.sql("DELETE FROM quiz_draw_result")
         save(remove_media="on")
         self.assertEqual(self.sql("SELECT media_format,media_data FROM questions"), [(None, None)])
+
+    def test_export_import_restores_questions_and_attachments(self):
+        url = "/questions/export/"
+        self.assertRedirects(self.get(url), "/login/", fetch_redirect_response=False)
+        self.log_in()
+        stream = BytesIO()
+        pixels = random.Random(325).randbytes(400 * 400 * 3)
+        Image.frombytes("RGB", (400, 400), pixels).save(stream, format="PNG")
+        self.assertRedirects(
+            self.post(
+                "/questions/new/",
+                self.question_data(
+                    sort_order=7,
+                    text="Вопрос с фото",
+                    media=SimpleUploadedFile("image.png", stream.getvalue()),
+                ),
+            ),
+            "/questions/",
+            fetch_redirect_response=False,
+        )
+        self.assertRedirects(
+            self.post(
+                "/questions/new/",
+                self.question_data(
+                    sort_order=3,
+                    text="Скрытый вопрос",
+                    is_active="",
+                    photo_file_id="example_file_id",
+                ),
+            ),
+            "/questions/",
+            fetch_redirect_response=False,
+        )
+        image_data = self.sql("SELECT media_data FROM questions WHERE sort_order=7")[0][0]
+        self.assertContains(self.get("/questions/"), "Экспорт JSON")
+        downloaded = self.get(url)
+        self.assertEqual(downloaded.status_code, 200)
+        self.assertEqual(downloaded["Content-Disposition"], 'attachment; filename="questions.json"')
+        self.assertEqual(downloaded["Cache-Control"], "no-store")
+        document = json.loads(downloaded.content)
+        self.assertEqual([question["sort_order"] for question in document], [3, 7])
+        self.assertFalse(document[0]["is_active"])
+        self.assertEqual(document[0]["photo_file_id"], "example_file_id")
+        self.assertEqual(
+            document[1]["options"],
+            [
+                {"text": "Да", "is_correct": True},
+                {"text": "Нет", "is_correct": False},
+            ],
+        )
+        self.assertEqual(b64decode(document[1]["media"]["base64"]), image_data)
+        self.assertEqual(self.get("/questions/1/export/").json(), [document[1]])
+        self.assertGreater(len(downloaded.content), 270_000)
+        self.sql("DELETE FROM questions")
+        self.assertRedirects(
+            self.post(
+                "/questions/import/",
+                {"document": SimpleUploadedFile("questions.json", downloaded.content)},
+            ),
+            "/questions/",
+            fetch_redirect_response=False,
+        )
+        self.assertEqual(
+            self.sql(
+                "SELECT sort_order,text,is_active,photo_file_id,media_format FROM questions ORDER BY sort_order"
+            ),
+            [
+                (3, "Скрытый вопрос", False, "example_file_id", None),
+                (7, "Вопрос с фото", True, None, "png"),
+            ],
+        )
+        self.assertEqual(self.get(url).json(), document)
+
+    def test_export_over_limit_falls_back_to_page_or_single_question(self):
+        self.log_in()
+        self.sql("""
+            INSERT INTO questions (sort_order, text)
+            SELECT n, 'Тестовый вопрос' FROM generate_series(1, 101) n
+        """)
+        response = self.get("/questions/export/", follow=True)
+        self.assertContains(response, "Скачайте текущую страницу или вопросы отдельными файлами")
+        page = self.get("/questions/export/?page=2").json()
+        self.assertEqual(len(page), quiz.PAGE_SIZE)
+        self.assertEqual(page[0]["sort_order"], quiz.PAGE_SIZE + 1)
+        self.assertEqual(self.get("/questions/1/export/").status_code, 200)
 
     def test_upload_rejects_fake_media_and_oversized_requests(self):
         self.log_in()
