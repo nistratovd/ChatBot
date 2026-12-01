@@ -10,6 +10,7 @@ from aiogram.methods import SendMessage
 from aiogram.types import User
 from django.db import connections
 
+from app.bot import process_answer
 from app.quiz_access import AccessPolicyChanged
 from app.quiz_publication import confirm_channel_publication, publish_draw
 from app.quiz_run import QuizClosed, draw_due_winners
@@ -69,6 +70,91 @@ class QuizScheduleTests(WebTestCase):
         self.assertEqual(
             self.sql("SELECT min_correct_percent, winner_count FROM quiz_run_settings"), [(90, 2)]
         )
+
+    def test_final_telegram_message_shows_only_completed_participants_own_score_when_enabled(self):
+        self.log_in()
+        self.sql("""
+            INSERT INTO questions (sort_order,text) VALUES (1,'Первый вопрос'), (2,'Второй вопрос');
+            INSERT INTO answer_options (question_id, text, is_correct, sort_order)
+            VALUES (1,'Да',TRUE,1), (1,'Нет',FALSE,2), (2,'Да',TRUE,1), (2,'Нет',FALSE,2);
+        """)
+
+        def save_settings(enabled):
+            page = self.get("/quiz/")
+            form = {
+                "revision": page.context["current"]["revision"],
+                "active": "on",
+                "min_correct_percent": 100,
+                "winner_count": 1,
+                "announcement_template": "{winners}",
+                "completion_message": "Спасибо <участник>!",
+            }
+            if enabled:
+                form["show_participant_statistics"] = "on"
+            self.assertRedirects(self.post("/quiz/", form), "/quiz/", fetch_redirect_response=False)
+            self.assertEqual(quiz.quiz_schedule()[0]["show_participant_statistics"], enabled)
+
+        page = self.get("/quiz/")
+        self.assertContains(page, "Показывать участнику его результат")
+        self.assertFalse(page.context["current"]["show_participant_statistics"])
+        save_settings(True)
+        first = User(id=501, first_name="Первый", is_bot=False)
+        second = User(id=502, first_name="Второй", is_bot=False)
+
+        async def complete_and_check():
+            async with await self.open_pool() as pool:
+                repo = QuizRepository(pool)
+                own = await repo.get_or_create_active_attempt(first)
+                other = await repo.get_or_create_active_attempt(second)
+                await repo.save_answer(attempt_id=other.id, user=second, option_id=1)
+                await repo.save_answer(attempt_id=other.id, user=second, option_id=3)
+                await repo.save_answer(attempt_id=own.id, user=first, option_id=1)
+                for attempt_id, user_id in (
+                    (own.id, first.id),
+                    (other.id, first.id),
+                    (other.id, None),
+                ):
+                    self.assertEqual(
+                        await repo.completion_message(attempt_id=attempt_id, user_id=user_id),
+                        "Спасибо <участник>!",
+                    )
+                message = AsyncMock()
+                message.chat = SimpleNamespace(id=first.id, type=ChatType.PRIVATE)
+                message.message_id = 500
+                message.answer.return_value = SimpleNamespace(chat=message.chat, message_id=501)
+                callback = SimpleNamespace(
+                    data=f"answer:v2:{own.id}:4",
+                    message=message,
+                    from_user=first,
+                    answer=AsyncMock(),
+                    bot=AsyncMock(),
+                )
+                await process_answer(callback, repo)
+                message.answer.assert_awaited_once()
+                self.assertEqual(
+                    message.answer.await_args.args[0],
+                    "Спасибо &lt;участник&gt;!\n\nВаш результат\n"
+                    "Правильных ответов: 1\nНеправильных ответов: 1",
+                )
+                self.assertIn(
+                    "Правильных ответов: 2\nНеправильных ответов: 0",
+                    await repo.completion_message(attempt_id=other.id, user_id=second.id),
+                )
+                return own.id
+
+        own_id = asyncio.run(complete_and_check())
+        save_settings(False)
+
+        async def check_disabled():
+            async with await self.open_pool() as pool:
+                self.assertEqual(
+                    await QuizRepository(pool).completion_message(
+                        attempt_id=own_id, user_id=first.id
+                    ),
+                    "Спасибо <участник>!",
+                )
+
+        asyncio.run(check_disabled())
 
     def test_empty_quiz_does_not_record_attempts_and_legacy_rows_are_hidden(self):
         actor = User(id=1234, first_name="Участник", is_bot=False)

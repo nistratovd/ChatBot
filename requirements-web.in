@@ -4,3 +4,4 @@ django-otp>=1.7.5,<2
 psycopg[binary]>=3.3.9,<4
 argon2-cffi>=25.1,<26
 gunicorn>=26.2,<27
+Pillow>=13,<14

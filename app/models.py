@@ -10,6 +10,8 @@ class Question:
     photo_url: str | None
     photo_file_id: str | None
     display_number: int | None
+    media_format: str | None = None
+    media_data: bytes | None = None
 
 
 @dataclass(slots=True, frozen=True)

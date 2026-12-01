@@ -18,10 +18,28 @@ class QuizRepository:
     def __init__(self, pool: asyncpg.Pool) -> None:
         self.pool = pool
 
-    async def completion_message(self) -> str:
-        return await self.pool.fetchval(
-            "SELECT completion_message FROM quiz_run_settings WHERE singleton"
+    async def completion_message(self, *, attempt_id: int, user_id: int | None) -> str:
+        text, correct, incorrect = await self.pool.fetchrow(
+            """
+            SELECT s.completion_message, score.correct, score.incorrect
+            FROM quiz_run_settings s
+            LEFT JOIN quiz_attempts a
+                ON s.show_participant_statistics AND a.id=$1 AND a.telegram_user_id=$2
+                AND a.completed_at IS NOT NULL AND a.total_questions > 0
+            LEFT JOIN LATERAL (
+                SELECT count(*) FILTER (WHERE is_correct) AS correct,
+                       count(*) FILTER (WHERE NOT is_correct) AS incorrect
+                FROM user_answers
+                WHERE attempt_id=a.id AND telegram_user_id=a.telegram_user_id
+            ) score ON a.id IS NOT NULL
+            WHERE s.singleton
+            """,
+            attempt_id,
+            user_id,
         )
+        if correct is None:
+            return text
+        return f"{text}\n\nВаш результат\nПравильных ответов: {correct}\nНеправильных ответов: {incorrect}"
 
     async def access_policy(self, user_id: int, *, connection=None) -> AccessPolicy:
         reader = self.pool if connection is None else connection
@@ -260,10 +278,13 @@ class QuizRepository:
     async def get_next_question(self, attempt_id: int) -> Question | None:
         row = await self.pool.fetchrow(
             """
-            SELECT q.id, q.sort_order, q.text, q.photo_url, q.photo_file_id, q.display_number
+            SELECT q.id, q.sort_order, q.text, q.photo_url, q.photo_file_id, q.display_number,
+                   q.media_format, q.media_data
             FROM (
                 SELECT
-                    active_questions.*,
+                    active_questions.id, active_questions.sort_order, active_questions.text,
+                    active_questions.photo_url, active_questions.photo_file_id,
+                    active_questions.media_format, active_questions.media_data,
                     NULLIF(
                         ROW_NUMBER() OVER (ORDER BY active_questions.sort_order ASC, active_questions.id ASC) - 1,
                         0
@@ -479,6 +500,8 @@ async def apply_schema(pool: asyncpg.Pool, sql_path: Path | None = None) -> None
             Path("app/sql/003_quiz_schedule.sql"),
             Path("app/sql/004_draw_publication.sql"),
             Path("app/sql/005_round_archive.sql"),
+            Path("app/sql/006_question_media.sql"),
+            Path("app/sql/007_participant_statistics.sql"),
         )
     )
     async with pool.acquire() as conn, conn.transaction():
@@ -494,6 +517,8 @@ def _question_from_row(row: asyncpg.Record) -> Question:
         text=row["text"],
         photo_url=row["photo_url"],
         photo_file_id=row["photo_file_id"],
+        media_format=row["media_format"],
+        media_data=row["media_data"],
         display_number=row["display_number"],
     )
 

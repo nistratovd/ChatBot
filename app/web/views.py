@@ -37,7 +37,7 @@ from app.web.forms import (
     OptionSet,
     PublicationChannelForm,
     PublicationResultForm,
-    QuestionForm,
+    QuestionEditorForm,
     QuizScheduleForm,
     TelegramAccessForm,
     parse_page,
@@ -319,7 +319,8 @@ def question_editor(request, question_id=None):
             status=409,
         )
     data = request.POST if request.method == "POST" else None
-    form = QuestionForm(data, initial=initial)
+    files = request.FILES if request.method == "POST" else None
+    form = QuestionEditorForm(data, files, initial=initial)
     form.fields["version"].required = question_id is not None
     formset = OptionSet(data, initial=options, prefix="options")
     if request.method == "POST":
@@ -348,6 +349,7 @@ def question_editor(request, question_id=None):
             "form": form,
             "formset": formset,
             "question_id": question_id,
+            "media_format": initial.get("media_format"),
         },
     )
 

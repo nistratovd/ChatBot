@@ -167,6 +167,8 @@ def provision_quiz(connection, database, runtime):
         "003_quiz_schedule.sql",
         "004_draw_publication.sql",
         "005_round_archive.sql",
+        "006_question_media.sql",
+        "007_participant_statistics.sql",
     ):
         migration = ROOT / "app/sql" / filename
         connection.execute(migration.read_text(encoding="utf-8"))

@@ -1,4 +1,5 @@
 import logging
+import re
 import time
 from datetime import UTC, datetime, timedelta
 from ipaddress import ip_address
@@ -13,6 +14,7 @@ from django.urls import Resolver404, resolve
 from django.utils.crypto import get_random_string, salted_hmac
 
 from app.web.models import RequestWindow, UsedConfirmation
+from app.web.question_media import MAX_QUESTION_REQUEST_BYTES, QUESTION_EDITOR_PATH
 
 audit_logger = logging.getLogger("quiz.audit")
 PUBLIC_VIEWS = {"login", "style", "editor-js"}
@@ -61,7 +63,12 @@ class RequestBounds:
             size = request.META.get("CONTENT_LENGTH", "")
             if not size.isascii() or not size.isdecimal() or len(size) > 12:
                 return HttpResponse("Укажите размер запроса.", status=411)
-            if int(size) > settings.MAX_REQUEST_BYTES:
+            limit = settings.MAX_REQUEST_BYTES
+            if request.content_type == "multipart/form-data" and re.fullmatch(
+                QUESTION_EDITOR_PATH, request.path_info
+            ):
+                limit = MAX_QUESTION_REQUEST_BYTES
+            if int(size) > limit:
                 audit("request_too_large")
                 return HttpResponse("Превышен допустимый размер запроса.", status=413)
         return self.get_response(request)

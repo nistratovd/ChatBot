@@ -13,6 +13,7 @@ from aiogram.filters import Command, CommandStart
 from aiogram.methods import GetUpdates
 from aiogram.types import (
     BotCommand,
+    BufferedInputFile,
     CallbackQuery,
     InaccessibleMessage,
     Message,
@@ -190,7 +191,9 @@ async def process_answer(callback: CallbackQuery, repo: QuizRepository) -> None:
 
     if saved.completed:
         sent = await callback.message.answer(
-            escape_html_text(await repo.completion_message()),
+            escape_html_text(
+                await repo.completion_message(attempt_id=attempt_id, user_id=callback.from_user.id)
+            ),
             reply_markup=restart_keyboard(),
             protect_content=True,
         )
@@ -258,7 +261,7 @@ async def send_next_question(
     question = await repo.get_next_question(attempt_id)
     if question is None:
         sent = await message.answer(
-            escape_html_text(await repo.completion_message()),
+            escape_html_text(await repo.completion_message(attempt_id=attempt_id, user_id=user_id)),
             reply_markup=restart_keyboard(),
             protect_content=True,
         )
@@ -318,31 +321,33 @@ async def _send_question(
         text = f"{escape_html_text(intro_text)}\n\n{text}"
 
     keyboard = question_keyboard(options, attempt_id)
-    photo = question.photo_file_id or question.photo_url
-    if not photo:
-        sent = await message.answer(text, reply_markup=keyboard, protect_content=True)
-        if user_id is not None:
-            await remember_bot_message(repo, sent, user_id)
-        return
+    media = question.photo_file_id or question.photo_url
+    if question.media_data is not None:
+        media = BufferedInputFile(question.media_data, filename=f"question.{question.media_format}")
 
-    try:
-        sent = await message.answer_photo(
-            photo=photo,
-            caption=text,
-            reply_markup=keyboard,
-            protect_content=True,
-        )
-        if user_id is not None:
-            await remember_bot_message(repo, sent, user_id)
-    except TelegramBadRequest as exc:
-        logger.warning(
-            "Failed to send photo for question %s, falling back to text: %s",
-            question.id,
-            exc,
-        )
-        sent = await message.answer(text, reply_markup=keyboard, protect_content=True)
-        if user_id is not None:
-            await remember_bot_message(repo, sent, user_id)
+    if media:
+        try:
+            attachment_options = {
+                "caption": text,
+                "reply_markup": keyboard,
+                "protect_content": True,
+            }
+            if question.media_format == "mp4":
+                sent = await message.answer_video(
+                    video=media, supports_streaming=True, **attachment_options
+                )
+            else:
+                sent = await message.answer_photo(photo=media, **attachment_options)
+        except TelegramBadRequest:
+            logger.warning("Telegram rejected media for question %s", question.id)
+        else:
+            if user_id is not None:
+                await remember_bot_message(repo, sent, user_id)
+            return
+
+    sent = await message.answer(text, reply_markup=keyboard, protect_content=True)
+    if user_id is not None:
+        await remember_bot_message(repo, sent, user_id)
 
 
 async def record_poll(make_request, bot, method):

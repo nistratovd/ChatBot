@@ -8,6 +8,7 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 
 from app.quiz_announcement import format_announcement, validate_announcement
+from app.web.question_media import read_media
 
 MAX_OPTIONS = 10
 MAX_IMPORT_QUESTIONS = 100
@@ -71,6 +72,39 @@ class QuestionForm(forms.Form):
         cleaned = super().clean()
         if cleaned.get("photo_url") and cleaned.get("photo_file_id"):
             raise ValidationError("Выберите один источник изображения.")
+        return cleaned
+
+
+class QuestionEditorForm(QuestionForm):
+    media = forms.FileField(
+        label="Загрузить фото или видео",
+        required=False,
+        max_length=255,
+        help_text="JPEG, PNG или видео MP4 до 10 МиБ. Для загрузки файла оставьте ссылку и Telegram file ID пустыми.",
+        widget=forms.FileInput(attrs={"accept": "image/jpeg,image/png,video/mp4"}),
+    )
+    remove_media = forms.BooleanField(label="Удалить загруженный файл", required=False)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if not self.initial.get("media_format"):
+            self.fields.pop("remove_media")
+
+    def clean_media(self):
+        upload = self.cleaned_data["media"]
+        if upload is None:
+            return None
+        try:
+            return read_media(upload)
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
+
+    def clean(self):
+        cleaned = super().clean()
+        if cleaned.get("media") and (
+            cleaned.get("photo_url") or cleaned.get("photo_file_id") or cleaned.get("remove_media")
+        ):
+            self.add_error("media", "Выберите одно действие с вложением.")
         return cleaned
 
 
@@ -172,6 +206,12 @@ class QuizScheduleForm(forms.Form):
         required=False,
         max_length=1000,
         widget=forms.Textarea(attrs={"rows": 3}),
+    )
+
+    show_participant_statistics = forms.BooleanField(
+        label="Показывать участнику его результат",
+        help_text="После последнего ответа бот сообщит количество правильных и неправильных ответов участника.",
+        required=False,
     )
 
     publication_chat_id = forms.ChoiceField(

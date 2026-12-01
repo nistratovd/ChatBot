@@ -197,7 +197,10 @@ def question_list(page):
 def get_question(question_id):
     with cursor() as db:
         db.execute(
-            "SELECT sort_order, text, photo_url, photo_file_id, is_active, xmin::text FROM questions WHERE id=%s",
+            """
+            SELECT sort_order, text, photo_url, photo_file_id, is_active, xmin::text, media_format
+            FROM questions WHERE id=%s
+            """,
             (question_id,),
         )
         question = db.fetchone()
@@ -212,7 +215,15 @@ def get_question(question_id):
         ]
     return dict(
         zip(
-            ("sort_order", "text", "photo_url", "photo_file_id", "is_active", "version"),
+            (
+                "sort_order",
+                "text",
+                "photo_url",
+                "photo_file_id",
+                "is_active",
+                "version",
+                "media_format",
+            ),
             question,
             strict=True,
         )
@@ -232,6 +243,13 @@ def ensure_content_editable(db):
 
 
 def write_question(db, question, options, *, question_id=None, import_by_order=False):
+    media_format, media_data = question.get("media") or (None, None)
+    replace_media = bool(
+        media_format
+        or question.get("remove_media")
+        or question["photo_url"]
+        or question["photo_file_id"]
+    )
     fields = (
         question["sort_order"],
         question["text"],
@@ -248,10 +266,12 @@ def write_question(db, question, options, *, question_id=None, import_by_order=F
             raise StaleQuestion
         db.execute(
             """
-            UPDATE questions SET sort_order=%s, text=%s, photo_url=%s, photo_file_id=%s, is_active=%s
+            UPDATE questions SET sort_order=%s, text=%s, photo_url=%s, photo_file_id=%s, is_active=%s,
+                media_format=CASE WHEN %s THEN %s ELSE media_format END,
+                media_data=CASE WHEN %s THEN %s ELSE media_data END
             WHERE id=%s RETURNING id
         """,
-            (*fields, question_id),
+            (*fields, replace_media, media_format, replace_media, media_data, question_id),
         )
     elif import_by_order:
         db.execute(
@@ -259,17 +279,22 @@ def write_question(db, question, options, *, question_id=None, import_by_order=F
             INSERT INTO questions (sort_order, text, photo_url, photo_file_id, is_active)
             VALUES (%s, %s, %s, %s, %s)
             ON CONFLICT (sort_order) DO UPDATE SET text=EXCLUDED.text, photo_url=EXCLUDED.photo_url,
-                photo_file_id=EXCLUDED.photo_file_id, is_active=EXCLUDED.is_active RETURNING id
+                photo_file_id=EXCLUDED.photo_file_id, is_active=EXCLUDED.is_active,
+                media_format=CASE WHEN EXCLUDED.photo_url IS NULL AND EXCLUDED.photo_file_id IS NULL
+                                  THEN questions.media_format END,
+                media_data=CASE WHEN EXCLUDED.photo_url IS NULL AND EXCLUDED.photo_file_id IS NULL
+                                THEN questions.media_data END
+            RETURNING id
         """,
             fields,
         )
     else:
         db.execute(
             """
-            INSERT INTO questions (sort_order, text, photo_url, photo_file_id, is_active)
-            VALUES (%s, %s, %s, %s, %s) RETURNING id
+            INSERT INTO questions (sort_order, text, photo_url, photo_file_id, is_active, media_format, media_data)
+            VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id
         """,
-            fields,
+            (*fields, media_format, media_data),
         )
     row = db.fetchone()
     if row is None:
@@ -316,6 +341,7 @@ SCHEDULE_FIELDS = (
     "announcement_template",
     "publication_chat_id",
     "completion_message",
+    "show_participant_statistics",
 )
 
 
@@ -323,7 +349,8 @@ def quiz_schedule():
     with cursor() as db:
         db.execute("""
             SELECT active, starts_at, ends_at, automatic_draw, min_correct_percent,
-                   winner_count, announcement_template, publication_chat_id, completion_message, draw_requested, revision::text,
+                   winner_count, announcement_template, publication_chat_id, completion_message,
+                   show_participant_statistics, draw_requested, revision::text,
                    (SELECT pending_schedule FROM quiz_access_settings WHERE singleton), CASE
                     WHEN draw_requested THEN 'ended'
                     WHEN NOT active THEN 'paused'
@@ -393,7 +420,8 @@ def save_quiz_schedule(fields, *, expected_revision):
             """
             UPDATE quiz_run_settings
             SET revision=gen_random_uuid(), active=%s, starts_at=%s, ends_at=%s, automatic_draw=%s, min_correct_percent=%s,
-                winner_count=%s, announcement_template=%s, publication_chat_id=%s, completion_message=%s
+                winner_count=%s, announcement_template=%s, publication_chat_id=%s, completion_message=%s,
+                show_participant_statistics=%s
             WHERE singleton AND revision::text=%s AND NOT draw_requested
               AND NOT COALESCE(active AND automatic_draw AND ends_at <= clock_timestamp(), FALSE)
               AND NOT EXISTS (SELECT 1 FROM quiz_draw_result)
@@ -675,7 +703,16 @@ def store_archive(db, expected_draw):
         INSERT INTO quiz_round_archive_entries (archive_id, kind, entry_id, data)
         SELECT %s, entries.kind, entries.id, entries.data
         FROM (
-            SELECT 'question' AS kind, id, to_jsonb(q) AS data FROM questions q
+            SELECT 'question' AS kind, id,
+                   (SELECT to_jsonb(qmeta) FROM (
+                       SELECT q.id, q.sort_order, q.text, q.photo_url, q.photo_file_id,
+                              q.is_active, q.created_at
+                   ) qmeta) ||
+                   CASE WHEN q.media_data IS NULL THEN '{}'::jsonb ELSE jsonb_build_object(
+                       'media_format', q.media_format,
+                       'media_base64', replace(encode(q.media_data, 'base64'), chr(10), '')
+                   ) END AS data
+            FROM questions q
             UNION ALL SELECT 'option', id, to_jsonb(o) FROM answer_options o
             UNION ALL SELECT 'attempt', id, to_jsonb(a) FROM quiz_attempts a
             UNION ALL SELECT 'answer', id, to_jsonb(a) FROM user_answers a

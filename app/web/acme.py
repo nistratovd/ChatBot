@@ -10,6 +10,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 
+from app.web.question_media import MAX_QUESTION_REQUEST_BYTES, QUESTION_EDITOR_PATH
+
 LE_DIRECTORY = "https://acme-v02.api.letsencrypt.org/directory"
 DOMAIN = re.compile(
     r"(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])"
@@ -41,9 +43,7 @@ class AcmeConfig:
             raise AcmeError("Для Let’s Encrypt уберите WEB_TLS_CERT и WEB_TLS_KEY.")
         caddy = shutil.which("caddy")
         if not caddy:
-            raise AcmeError(
-                "Установите Caddy 2.10 или новее и добавьте caddy в PATH."
-            )
+            raise AcmeError("Установите Caddy 2.10 или новее и добавьте caddy в PATH.")
         directory = Path(data_dir) if data_dir else Path.home() / ".local/share/quizbot-caddy"
         if not directory.is_absolute():
             raise AcmeError("Задайте абсолютный путь в WEB_ACME_DATA_DIR.")
@@ -61,7 +61,20 @@ class AcmeConfig:
             email {self.email}
         }}
     }}
-    request_body {{
+    @question_upload {{
+        method POST
+        path_regexp {QUESTION_EDITOR_PATH}
+    }}
+    @ordinary_request {{
+        not {{
+            method POST
+            path_regexp {QUESTION_EDITOR_PATH}
+        }}
+    }}
+    request_body @question_upload {{
+        max_size {MAX_QUESTION_REQUEST_BYTES}
+    }}
+    request_body @ordinary_request {{
         max_size 270000
     }}
     reverse_proxy {bind} {{
